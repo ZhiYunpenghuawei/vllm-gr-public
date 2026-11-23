@@ -3,13 +3,10 @@
 """Native startup settings shared by Python and CLI entrypoints."""
 
 import argparse
-import logging
 import os
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 
 def configure_model_runner_default() -> None:
@@ -33,12 +30,6 @@ def configure_model_runner_default() -> None:
         # Normalize truthy spellings to "1": vLLM's env parser converts the
         # value with int(), which rejects "true"/"yes"/"on" (ValueError).
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
-        logger.warning(
-            "VLLM_USE_V2_MODEL_RUNNER=%s is an experimental vllm-gr path; "
-            "the V2 runner is beam_search-only (legacy beam_data frames "
-            "fail fast).",
-            value,
-        )
     elif normalized in ("0", "false", "no", "off", ""):
         # Likewise normalize falsy spellings (and empty string) to "0".
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"

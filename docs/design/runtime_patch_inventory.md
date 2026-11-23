@@ -1,10 +1,44 @@
 # Runtime patch inventory
 
-This page is the checked index of active runtime patches. It lists IDs in
-the order enforced by the [upstream patch contract test](../../tests/contract/test_upstream_patch_contracts.py),
-with each patch's scope, backend ownership, owner, installer and risk level.
-The authoritative data is [patch_inventory.yaml](patch_inventory.yaml); the
-rationale for each hook is in [runtime patches](module/runtime_patches.md).
+This page records active patch IDs, ownership, installers, process roles and
+the upstream assumption each hook protects. The
+[machine inventory](patch_inventory.yaml) records native targets, activation
+conditions, validation coverage and removal conditions. The
+[upstream patch contract test](../../tests/contract/test_upstream_patch_contracts.py)
+checks that the active IDs, ordering, scope and backend IDs match. See
+[patch activation and maintenance](#activation-and-maintenance) for the
+process lifecycle.
+
+## Activation and maintenance
+
+vLLM loads the GR general plugin in the processes that run inference. The
+plugin discovers an independent GR platform, resolves ModelRunner defaults and
+checks runtime compatibility. See the
+[GR platform integration guide](module/platform_backend.md) for platform
+selection and ownership.
+
+| Process | Activation |
+| --- | --- |
+| Frontend | The frontend patch plan installs the GR configuration and request adapters before native engine construction. |
+| EngineCore | EngineCore installs and verifies the dispatch and scheduling hooks, then checks actual Worker readiness before accepting requests. |
+| Worker | The selected GR Worker constructs its ModelRunner subclass and installs the remaining compatibility hooks at the required lifecycle points. Model loading initializes runner-owned attention and constraints. |
+
+Backend ownership identifies the shipped platform class responsible for a
+hook. Its installer can run later, for example when a Worker initializes its
+device or when native configuration becomes available. The patch modules
+verify native bindings so repeated initialization can reuse existing wrappers.
+
+## Maintaining a patch
+
+1. Update the [machine inventory](patch_inventory.yaml) and the
+   [runtime patch inventory](#active-patches) together when
+   changing a target, owner, activation or removal condition.
+2. Check the native methods, descriptors, wire values and direct import
+   bindings for the [supported runtime](../getting_started/installation.md#runtime-compatibility).
+3. Run the [contract test](../../tests/contract/test_upstream_patch_contracts.py)
+   and the validation listed for the changed hook. Retired IDs remain in the
+   machine inventory for traceability. Benchmark-only shims belong to their
+   benchmark and do not participate in production startup.
 
 ## Checked fields
 
@@ -53,6 +87,13 @@ Installer: `vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs`
 
 Risk: `medium`; process roles: `offline_frontend`, `api_server`
 
+The frontend appends flattened log probabilities through the GR implementation
+of the native fast-append method in
+[logprobs_patch.py](../../vllm_gr/v1/engine/logprobs_patch.py).
+Its arguments and the upstream flattened representation must stay compatible.
+The patch test checks offsets, ranks, and decoded tokens for empty and nonempty
+entries and omitted optional columns.
+
 ### GR-PATCH-004 — OpenAI Beam Serving Override
 
 Scope: `core`; backend ID: `null`
@@ -62,6 +103,12 @@ Owner: `vllm_gr/entrypoints/openai/serving_engine.py and protocol.py`
 Installer: `vllm_gr.entrypoints.openai.beam_search_patch.patch_beam_search and patch_sampling`
 
 Risk: `high`; process roles: `api_server`
+
+The serving frontend adapts native OpenAI-compatible Beam requests to
+grouped sessions. The startup verifier checks the Beam dispatch, Chat and
+Completion sampling bindings and the Completion `vllm_xargs` schema for
+integer lists. An incomplete binding or mismatched schema triggers repair.
+See the [HTTP Beam contract](../serving/completions.md).
 
 ### GR-PATCH-005 — EngineArgs Configuration Override
 
@@ -73,6 +120,11 @@ Installer: `vllm_gr.engine.arg_utils.patch_create_engine_config`
 
 Risk: `high`; process roles: `main`, `api_server`
 
+GR serve and `GRLLM` pass a validated snapshot through native
+`EngineArgs.additional_config`. The `create_engine_config` hook finalizes
+platform settings, selects the native `worker_cls` unless explicitly specified,
+and publishes compact Beam admission limits before Worker startup.
+
 ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
 
 Scope: `core`; backend ID: `null`
@@ -82,6 +134,10 @@ Owner: `vllm_gr/v1/engine/core_client.py, core_client_patch.py, beam_session_cli
 Installer: `vllm_gr.patch.install_engine_session_hooks`
 
 Risk: `critical`; process roles: `main`, `api_server`
+
+Client extensions submit a whole Beam session and route its wait, abort and
+release operations. A rejected submission must preserve the identity that the
+frontend uses to complete the request.
 
 ### GR-PATCH-008 — EngineCoreRequestType Extension
 
@@ -93,6 +149,10 @@ Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
 
 Risk: `critical`; process roles: `api_server`, `engine_core`
 
+GR adds a wire discriminator for grouped session submission to the native
+request type. An upstream enum value collision could send a valid message to
+the wrong handler.
+
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 
 Scope: `core`; backend ID: `null`
@@ -102,6 +162,10 @@ Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
 Risk: `critical`; process roles: `engine_core`
+
+EngineCore admits grouped submissions and routes their terminal results and
+retirement acknowledgements. Native socket dispatch and output collection must
+keep ordinary requests progressing alongside GR work.
 
 ### GR-PATCH-010 — Scheduler Beam Override
 
@@ -113,6 +177,10 @@ Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
 
 Risk: `critical`; process roles: `engine_core`
 
+Scheduling attaches Beam stage and retirement metadata to native scheduler
+outputs. Logical token accounting and outstanding worker receipts must agree
+before the next owner can be admitted.
+
 ### GR-PATCH-022 — Prefix-cache hash memoization
 
 Scope: `core`; backend ID: `null`
@@ -122,6 +190,10 @@ Owner: `vllm_gr/v1/core/kv_cache_utils.py`
 Installer: `vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch`
 
 Risk: `high`; process roles: `engine_core`
+
+Bounded per-process memoization avoids hashing identical prefix blocks and
+prompts repeatedly. Reinstallation checks the wrappers and the EngineCore
+binding that constructs the hasher.
 
 ### GR-PATCH-011 - CUDA array staging
 
@@ -163,6 +235,11 @@ Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
 
 Risk: `medium`; process roles: `worker`
 
+The worker binds the loaded table's token window to each model's logits
+processor. Processors without a window use native full-vocabulary projection.
+Sliced projection also adapts log-probability collection. Head-derived caches
+must stay valid across native weight reload.
+
 ### GR-PATCH-016 — NPU-aware Spawn Start Method
 
 Scope: `backend`; backend ID: `ascend`
@@ -172,6 +249,10 @@ Owner: `vllm_gr/platforms/ascend/spawn_patch.py`
 Installer: `vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch`
 
 Risk: `medium`; process roles: `main`, `engine_core`
+
+Ascend subprocesses must use a compatible start method when the parent has
+initialized the device. The Ascend integration installs spawn protection before
+native Worker initialization.
 
 ### GR-PATCH-018 — Ascend Penalties Warmup OOM Guard
 
@@ -183,6 +264,11 @@ Installer: `vllm_gr.v1.worker.npu.startup_patch.apply_penalties_warmup_oom_guard
 
 Risk: `medium`; process roles: `npu_worker`
 
+Ascend warmup can allocate penalty tensors that exceed available memory. The
+[NPU startup hook](../../vllm_gr/v1/worker/npu/startup_patch.py) handles the
+warmup allocation failure while preserving other execution errors.
+The inventory lists no behavioural test for this guard.
+
 ### GR-PATCH-019 — Ascend additional_config Sanitizer
 
 Scope: `backend`; backend ID: `ascend`
@@ -193,6 +279,11 @@ Installer: `vllm_gr.platforms.ascend.config_patch.apply_engine_core_config_sanit
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_patch.py)
+retains GR settings while filtering keys passed to the native configuration
+reader. Fresh EngineCore processes install the common plan before native
+construction. Worker startup also refreshes the filter's native bindings.
+
 ### GR-PATCH-021 — Contiguous Beam Prefix KV
 
 Scope: `backend`; backend ID: `ascend`
@@ -202,6 +293,12 @@ Owner: `vllm_gr/v1/worker/npu/kv_layout_patch.py`
 Installer: `vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_patch`
 
 Risk: `high`; process roles: `npu_worker`
+
+The [NPU cache layout patch](../../vllm_gr/v1/worker/npu/kv_layout_patch.py)
+lets eligible Ascend xllm Beam layers request contiguous prefix K/V at native
+allocation. Attention row selection is a separate reader (`select_beam_rows`)
+that checks layout, strides and format before using the paged block table.
+An unsuitable layout keeps the gather path.
 
 ## Retired patches
 

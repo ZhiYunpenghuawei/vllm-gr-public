@@ -1,4 +1,6 @@
 # Authoritative ownership for the remaining runtime compatibility hooks.
+# See docs/design/runtime_patch_inventory.md for the human-readable index and
+# rationale, and vllm_gr/platforms/compat.py for the supported runtime pins.
 schema_version: 3
 pre_upgrade_baseline:
   vllm: 0.22.1

@@ -21,7 +21,8 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     backend_id = "cuda"
     beam_attention_layout = "cuda"
     canonical_constraint_backend = "cuda"
-    default_use_v2_model_runner = False
+    # Let native vLLM select V2 and fall back to V1 for unsupported configurations.
+    default_use_v2_model_runner = None
     default_worker_decision = True
     supports_unconstrained = True
     supports_dynamic_width = True

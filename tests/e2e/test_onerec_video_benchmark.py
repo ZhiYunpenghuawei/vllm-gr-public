@@ -37,7 +37,7 @@ pytestmark = [
 ]
 
 BEAM_WIDTH = 128
-ENDPOINT = "/v1/chat/completions"
+ENDPOINT = "/v1/completions"
 BENCHMARK_MODULE = "benchmarks.open_one_rec"
 DATASET_REPO = "OpenOneRec/OpenOneRec-RecIF"
 BASELINE_PATH = REPO_ROOT / "tests/baseline/onerec_video_benchmark.json"
@@ -100,7 +100,6 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
 
 
 def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[str]:
-    template = REPO_ROOT / "benchmarks/open_one_rec/qwen3_soft_switch.jinja2"
     return [
         sys.executable,
         "-m",
@@ -118,10 +117,6 @@ def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[
         str(port),
         "--seed",
         "123",
-        "--chat-template",
-        str(template),
-        "--default-chat-template-kwargs",
-        '{"enable_thinking": false}',
         "--max-logprobs",
         "512",
         "--max_num_seqs",
@@ -291,7 +286,7 @@ def test_onerec_video_benchmark() -> None:
     timeout = int(os.environ.get("VLLM_GR_BENCHMARK_SERVE_TIMEOUT") or "600")
     online_args = [
         "--backend",
-        "openai-chat",
+        "openai",
         "--endpoint",
         ENDPOINT,
         "--port",

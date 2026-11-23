@@ -182,4 +182,5 @@ migrate to the direct-method interface.
 Install the vendor's native vLLM platform and GR platform package in each engine
 and worker environment. GR's packaging continues to support its existing CUDA
 and NPU targets; this design does not add an `external` packaging target.
-See [runtime patches](runtime_patches.md) for the remaining compatibility hooks.
+See the [runtime patch inventory](../runtime_patch_inventory.md#activation-and-maintenance)
+for the remaining compatibility hooks.

@@ -22,6 +22,8 @@ commit. For a manual run, it supplies the selected revision. The policy job
 validates the YAML and passes one set of resolved values to the benchmark jobs.
 Its summary records the tested commit, policy SHA-256 and effective thresholds.
 
+<a id="policy-selection"></a>
+
 Video-100 reads the model name of the visible accelerator and selects its entry
 in the [JSON baseline](../../../tests/baseline/onerec_video_benchmark.json).
 If the detected model has no entry, the test uses the top-level default
@@ -30,9 +32,16 @@ and whether the default baseline was used.
 
 ### GPU five-task Recall
 
-The GPU runner evaluates OneRec-1.7B with ModelRunner V1, batch size 4,
+The CUDA runner evaluates OneRec-1.7B with ModelRunner V1, batch size 4,
 beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
+
+V1 in the gate, test and baseline names refers to the native vLLM
+ModelRunner selected with `VLLM_USE_V2_MODEL_RUNNER=0`. The calibrated gate
+uses that runner and batch-four graph replay. This explicit baseline setting
+is separate from the application's automatic runner selection on CUDA. The
+[user guide](../../user_guide/feature_compatibility.md#support-matrix) covers
+the CUDA ModelRunner V2 deployment path.
 
 CI checks SID Recall@32 for each task against the
 [calibrated baseline](../../../benchmarks/beam_search/recall_baseline_batch4.json).
@@ -44,8 +53,9 @@ replay are separate blocking checks.
 #### Reproduce the CUDA gate
 
 The checked-in baseline records the model revision, dataset and artifact
-identities, runtime, and A100 calibration samples used for the vLLM 0.30.0
-floors. Reproduce the check with the pinned snapshot and prepared data on a GPU.
+identities, runtime version and A100 calibration samples used for the floors.
+Reproduce the check with the recorded runtime, pinned snapshot and prepared
+data on CUDA.
 
 ```bash
 V1_RECALL_BASELINE_FILE="$PWD/benchmarks/beam_search/recall_baseline_batch4.json" \
@@ -62,10 +72,16 @@ must meet the pass@1, pass@32, and recall@32 floors in the
 [Video-100 baseline](../../../tests/baseline/onerec_video_benchmark.json). Equality passes.
 An accuracy result below a blocking threshold fails the pytest case.
 
-The shared floors were calibrated using L20 and A100 measurements after the
-parent-score correction in `0f5018516f82`. Applying the same floors on Ascend
-is an acceptance policy decision. The test log records the thresholds used
-for each measured metric.
+The default floors were calibrated using L20 and A100 measurements after
+the parent-score correction in `0f5018516f82`. The baseline also defines
+board-specific Ascend accuracy overrides. Online request failures are
+blocking; performance thresholds are advisory. For non-streaming Beam
+Completions, reported TTFT measures time to the complete response; TPOT
+does not measure individual Decode steps. The test log records the
+thresholds used for each measured metric.
+
+The Buildkite nightly pipeline runs for main-branch builds with
+`NIGHTLY=1` and non-draft main-target PRs labeled `nightly-test`.
 
 The test loads `benchmark_data` from the gated `OpenOneRec/OpenOneRec-RecIF`
 dataset through the Hugging Face cache (`HF_HUB_CACHE`, or `$HF_HOME/hub`
