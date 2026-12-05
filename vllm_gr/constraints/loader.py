@@ -455,6 +455,10 @@ def load_constraint_backend(
         from vllm_gr.platforms import get_current_gr_platform
 
         backend_kind = ConstraintBackendKind(get_current_gr_platform().canonical_constraint_backend)
+    elif backend_kind is ConstraintBackendKind.NPU and device.type == "npu":
+        # The in-tree platform owns NPU selection, including callers still
+        # using the legacy explicit NPU configuration spelling.
+        backend_kind = ConstraintBackendKind.PLATFORM
     _validate_loader_inputs(
         device=device,
         vocab_size=vocab_size,

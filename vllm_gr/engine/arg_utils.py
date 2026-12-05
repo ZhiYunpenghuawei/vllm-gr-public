@@ -34,18 +34,30 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_constraint_backend(config: GRConfig) -> GRConfig:
-    """Resolve ``constraint.table.backend='auto'`` to the active device."""
+    """Bind auto and the legacy NPU spelling to the active backend."""
     if (
         config.constraint is None
         or config.constraint.table is None
-        or config.constraint.table.backend is not ConstraintBackendKind.AUTO
+        or config.constraint.table.backend
+        not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.NPU)
     ):
         return config
     from vllm_gr.platforms import get_current_gr_platform
 
-    return resolve_constraint_backend(
-        config, get_current_gr_platform().canonical_constraint_backend
-    )
+    platform = get_current_gr_platform()
+    if (
+        config.constraint.table.backend is ConstraintBackendKind.NPU
+        and platform.backend_id == "ascend"
+        and platform.canonical_constraint_backend == "platform"
+    ):
+        config = replace(
+            config,
+            constraint=replace(
+                config.constraint,
+                table=replace(config.constraint.table, backend=ConstraintBackendKind.AUTO),
+            ),
+        )
+    return resolve_constraint_backend(config, platform.canonical_constraint_backend)
 
 
 def _beam_worker_decision_default(
