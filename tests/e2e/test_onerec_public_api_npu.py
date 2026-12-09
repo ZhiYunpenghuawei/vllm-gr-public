@@ -471,6 +471,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
 
     exact_prefill = graph and not _padded_prefill_requested(os.environ)
     tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir, graph=graph)
+    config["beam_batch_sizes"] = [1, 2, 4, 5, 8]
     if graph:
         engine_kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
     comparison_prompts = _comparison_prompts(tokenizer, exact_prefill=exact_prefill)

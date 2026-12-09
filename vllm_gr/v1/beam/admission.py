@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -80,28 +80,44 @@ def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
     return platform.get_beam_limits(config)
 
 
-def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
-    """Check the peak number of input rows across Decode stages."""
+def decode_budget_error(
+    limits: BeamLimits,
+    *,
+    batch_size: int,
+    steps: int,
+    beam_width: int,
+    dynamic_beam_widths: Sequence[int] | None,
+) -> str | None:
+    """Check the resolved request's peak Decode input rows for HTTP and EngineCore."""
     budget = limits.max_decode_rows
-    if budget is None or request.beam_params.max_tokens == 1:
-        return
-    params = request.beam_params
+    if budget is None or steps <= 1:
+        return None
     # Prefill produces the first winners. Each remaining invocation consumes
     # the preceding stage's winners; the final output is never a model input.
-    input_width = (
-        params.beam_width
-        if params.dynamic_beam_widths is None
-        else max(params.dynamic_beam_widths[:-1])
-    )
-    physical_tokens = len(request.items) * input_width
+    input_width = beam_width if dynamic_beam_widths is None else max(dynamic_beam_widths[:-1])
+    physical_tokens = batch_size * input_width
     if physical_tokens > budget:
         device = limits.device_type.upper() if limits.device_type else "Native"
-        raise ValueError(
+        return (
             f"{device} Beam Decode requires {physical_tokens} physical tokens "
-            f"(batch_size={len(request.items)} * peak_input_width={input_width}), "
+            f"(batch_size={batch_size} * peak_input_width={input_width}), "
             f"exceeding max_num_batched_tokens={budget}; increase the token budget "
             "or reduce the batch size or Decode input widths"
         )
+    return None
+
+
+def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
+    params = request.beam_params
+    error = decode_budget_error(
+        limits,
+        batch_size=len(request.items),
+        steps=params.max_tokens,
+        beam_width=params.beam_width,
+        dynamic_beam_widths=params.dynamic_beam_widths,
+    )
+    if error is not None:
+        raise ValueError(error)
 
 
 def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = None) -> None:
@@ -155,14 +171,9 @@ def active_sequence_limit(scheduler_config: Any, *, default: int) -> int:
 
 
 def beam_execution_batch_limit(scheduler_config: Any) -> int:
+    """Return the scheduler and protocol ceiling. Admission also requires an allowed size."""
     protocol_limit = max(SUPPORTED_BEAM_BATCH_SIZES)
     return min(protocol_limit, active_sequence_limit(scheduler_config, default=protocol_limit))
-
-
-def decode_batch_capacity(config: Any, beam_width: int) -> int | None:
-    """Return the physical Decode batch cap used for frontend grouping."""
-    budget = beam_limits(config).max_decode_rows
-    return budget // beam_width if budget is not None else None
 
 
 def validate_dynamic_width_support(config: Any) -> None:

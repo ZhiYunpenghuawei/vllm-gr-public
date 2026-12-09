@@ -406,6 +406,33 @@ def test_prompt_and_generation_length_limit_after_truncation(
             servicer.build_batch([request])
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("allow_five", [False, True])  # type: ignore[misc]
+def test_generate_batch_requires_listed_prompt_count(allow_five: bool) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, _):
+            backend.scheduler_config.max_num_seqs = 8
+            if allow_five:
+                GRConfig(
+                    beam_max_width=2, deployment=DeploymentOptions(beam_batch_sizes=(5,))
+                ).write_to_vllm_config(backend.vllm_config)
+            batch = pb.BatchGenerateRequest(requests=[message(i) for i in range(5)])
+            if allow_five:
+                response = await stub.GenerateBatch(batch, timeout=5)
+                assert len(response.items) == 5 and len(submitted) == 1
+            else:
+                with pytest.raises(grpc.aio.AioRpcError) as caught:
+                    await stub.GenerateBatch(batch, timeout=5)
+                assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+                assert "gr.beam_batch_sizes" in caught.value.details()
+                assert not submitted
+
+    asyncio.run(run())
+
+
 def test_dynamic_beam_default_result_width_over_grpc() -> None:
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):

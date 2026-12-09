@@ -757,6 +757,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         }
     beam_config: dict[str, object] = {
         "beam_graph_enabled": not is_npu or args.execution == "graph",
+        "beam_batch_sizes": sorted({1, args.batch_size}),
         "worker_decision": True,
         "beam_width": [args.beam_width] * args.generated_steps,
         "candidate_width": candidate_widths,
@@ -772,8 +773,6 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         beam_config["decode_graph_batch_size"] = args.batch_size
         if dynamic_widths is not None and len(dynamic_widths) > 1:
             beam_config["decode_graph_widths"] = sorted(set(dynamic_widths[:-1]))
-    else:
-        beam_config["beam_batch_sizes"] = sorted({1, args.batch_size})
     params = BeamSearchParams(
         beam_width=args.beam_width,
         dynamic_beam_widths=dynamic_widths,

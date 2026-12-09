@@ -312,7 +312,9 @@ def test_public_result_keeps_the_accepted_boundary_ids(
 
 @pytest.mark.parametrize("batch_size", range(1, 9))  # type: ignore[misc]
 def test_offline_inputs_preserve_caller_formed_batch_order(batch_size: int) -> None:
-    engine = _make_engine()
+    config = _canonical_gr_config()
+    config["gr"]["beam_batch_sizes"] = [batch_size]
+    engine = _make_engine(additional_config={"vllm_gr": config})
     engine.get_supported_tasks = lambda: ("generate",)
     tokenizer = SimpleNamespace(
         eos_token_id=2,
@@ -676,7 +678,18 @@ def test_request_k_schedule_overrides_startup_candidate_width(
         assert view.output_width == (widths or [4, 4, 4])[stage]
 
 
-def test_offline_inputs_reject_unsupported_batch_size_before_admission() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "size, message",
+    [
+        (3, "beam_batch_sizes"),
+        (5, "beam_batch_sizes"),
+        (8, "beam_batch_sizes"),
+        (9, "supports batch sizes"),
+    ],
+)
+def test_offline_inputs_reject_unsupported_batch_size_before_admission(
+    size: int, message: str
+) -> None:
     engine = _make_engine()
     engine.get_supported_tasks = lambda: ("generate",)
     tokenizer = SimpleNamespace(eos_token_id=2, convert_tokens_to_ids=lambda token: None)
@@ -686,11 +699,11 @@ def test_offline_inputs_reject_unsupported_batch_size_before_admission() -> None
         _lora_request_to_seq=lambda lora, size: [lora] * size,
     )
 
-    with pytest.raises(BeamSearchRequestError, match="supports batch sizes"):
+    with pytest.raises(BeamSearchRequestError, match=message):
         BeamSearchInputProcessor(engine).process_offline_inputs(
             llm,
             OfflineBeamSearchRequest(
-                prompts=[[10 * i] for i in range(1, 10)],
+                prompts=[[10 * i] for i in range(1, size + 1)],
                 params=BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
             ),
         )

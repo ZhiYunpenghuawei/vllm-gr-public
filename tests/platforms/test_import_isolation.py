@@ -86,7 +86,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "native_ascend", "musa"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
@@ -95,6 +95,7 @@ vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
 assert "vllm_gr.platforms.ascend.platform" not in sys.modules
+assert "vllm_gr.platforms.npu.gr_platform" not in sys.modules
 assert "vllm_musa" not in sys.modules
 assert "vllm_gr.platforms.musa.platform" not in sys.modules
 

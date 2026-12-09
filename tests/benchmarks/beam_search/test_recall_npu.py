@@ -39,7 +39,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 def test_ascend_recall_config(tmp_path: Path) -> None:
     config = recall_gr_config(
         beam_width=128,
-        batch_size=4,
+        batch_sizes=[1, 2, 4],
         buckets=[],
         artifact=tmp_path / "constraints.safetensors",
         artifact_digest="sha256:" + "a" * 64,
@@ -48,6 +48,7 @@ def test_ascend_recall_config(tmp_path: Path) -> None:
     )
     table = config["constraint_table"]
     assert isinstance(table, dict) and table["backend"] == "npu"
+    assert config["beam_batch_sizes"] == [1, 2, 4]
     assert config["decode_graph_batch_size"] == 4
     assert config["decode_graph_widths"] == [128]
     assert config["prefill_graph_enabled"] is False

@@ -208,8 +208,10 @@ Both modes require:
 
 - CUDA or NPU.
 - `async_scheduling=True`.
-- Logical B=1..8 with shared generation parameters; online batch/capture policy
-  defaults to `[1, 2, 4]` and must fit engine capacity.
+- Shared generation parameters and an exact prompt count in
+  [`gr.beam_batch_sizes`](../../../docs/configuration/README.md#batch-sizes-and-token-budgets)
+  on every backend. This example sets the list to include 1 and the requested
+  `--batch-size`. For direct API calls the default is `[1, 2, 4]`.
 - TP, PP, DP, DCP, and PCP sizes equal to 1.
 - Set the request `beam_width` to the maximum value in `gr.beam_width`.
 - Token/text prompts rather than embedding prompts.
@@ -621,10 +623,9 @@ check the captured shape and `fallbacks` when comparing graph performance.
 
 ### Per-stage Beam widths through the Python API
 
-CUDA and NPU Beam support a retained Beam width for each generated token, plus a
-separate final result limit. CUDA and constrained NPU Beam can additionally set
-a per-parent candidate count for each stage. Omitting it preserves the existing
-candidate-width policy.
+CUDA and native Ascend V2 support a retained width per prompt (W), a candidate
+limit per parent (K) at each step, and a separate final result limit.
+These settings work with or without a constraint table.
 
 For an existing NPU engine `llm` and a B=1, 2, or 4 batch `prompts`, use:
 
@@ -646,48 +647,40 @@ params = BeamSearchParams(
 outputs = llm.beam_search(prompts, params)
 ```
 
-For CUDA and constrained NPU Beam, K and W can be configured independently after
-the first stage:
+To grow from 64 to 128 beams while taking at most 64 candidates per parent,
+use the following schedule on an engine with capacity 128.
 
 ```python
 params = BeamSearchParams(
-    beam_width=4,
-    dynamic_beam_widths=[2, 4, 4],  # W1, W2, W3
-    per_parent_beam_widths=[2, 2, 1],        # K1, K2, K3 per parent
-    result_width=2,
+    beam_width=128,
+    dynamic_beam_widths=[64, 128, 128],
+    per_parent_beam_widths=[64, 64, 64],
     max_tokens=3,
     ignore_eos=True,
 )
 ```
 
-The first stage requires `K_1=W_1`. Each later stage must satisfy
-`W_i <= W_(i-1) * K_i`. W supports up to 1024. Unconstrained CUDA supports K
-up to 1024; current constraint-table operators cap K at 256.
+The first step has one parent, so `K[0] = W[0]`. At each later step,
+`W[i] <= W[i - 1] * K[i]`. Here the second step keeps the best 128 paths
+by cumulative score across up to `64 * 64 = 4096` candidates.
 
-An explicit `per_parent_beam_widths` overrides the startup
-`gr.beam_candidate_width` (resolved from `gr.candidate_width`), subject to
-backend `max_top_k` capacity.
-Without it, existing behavior and startup configuration restrictions remain.
-Each configured per-parent K is an upper bound: the shared execution policy uses
-`min(K, W_out)` candidates per parent because no parent can supply more than
-`W_out` winners to the retained set.
-NPU Beam also accepts this schedule and uses dynamic selection even when retained
-widths are fixed. Candidate selection remains outside the model graph; graph
-input rows still depend on batch size and the preceding retained width.
-This NPU path requires an enabled canonical NPU Constraint Table; it does not
-add unconstrained NPU generation. An explicit schedule can order tied candidates
-differently and retain different candidates at a tied cutoff from native
-selection, even when its widths happen to match.
+`per_parent_beam_widths` overrides the configured candidate schedule within
+the engine's capacity. Changing only `dynamic_beam_widths` preserves a varying
+K schedule from [the deployment settings](../../../docs/configuration/README.md#beam-settings).
+Each parent contributes at most `min(K, W)` candidates. Unconstrained K can
+reach 1024. Constraint tables cap K at 256 and at the configured `max_top_k`.
+On native Ascend V2, candidate selection runs outside the model graph.
+Decode input rows depend on batch size and the preceding retained width.
+Different selection paths can break ties differently at the cutoff.
 HTTP clients can pass the schedule in `vllm_xargs` through Completion or Chat;
 native non-GR Beam rejects an explicit schedule.
 
-`beam_width` remains the engine capacity in `[1, 256]` and must equal
+`beam_width` remains the engine capacity in `[1, 1024]` and must equal
 the maximum value in `gr.beam_width`.
-The schedule has exactly one integer in `[1, beam_width]` per effective generated
-step N, which must equal 3 when the constraint table is enabled. Without
-constraints, N can range from 1 through `gr.max_decode_steps`, subject to the
-backend's existing capacity limits. Begin/end boundary positions are excluded
-from the schedule. With both boundary tokens above, `max_tokens=5` means N=3:
+`dynamic_beam_widths` has one integer in `[1, beam_width]` per effective
+generated step. Dynamic schedules support one to three steps within `gr.max_decode_steps`.
+A constraint table requires three steps. Begin/end boundary positions are excluded
+from the schedule. In the first example, `max_tokens=5` means N=3:
 retain 128 SA candidates, then 64 SB candidates, then 32 SC candidates.
 The API appends BEGIN before Prefill; do not append it again to the input prompt.
 END is handled by the existing boundary/output rules, not an extra scheduled
@@ -706,8 +699,8 @@ valid paths may produce fewer. If omitted, R is the final schedule width, or
 `beam_width` when no schedule is supplied. Setting only `result_width` limits
 returned results while retaining the fixed search widths.
 
-Use the existing NPU Beam constraints: an enabled canonical NPU Constraint Table,
-`async_scheduling=True`, `enable_chunked_prefill=False`, token/text prompts,
+For native Ascend V2, use `async_scheduling=True`,
+`enable_chunked_prefill=False`, token/text prompts,
 `ignore_eos=True`, and `catalog_strategy=None`. Existing TP/PP/DP/DCP/PCP=1,
 FP16/BF16 and unsupported-model restrictions still apply. These options do not
 add concurrent sessions or per-prompt schedules. Engine processes must use the
@@ -724,12 +717,13 @@ have the same final length, so truncating to `result_width` before length
 normalization preserves score order. Variable-length early stopping is not
 supported by this dynamic-width implementation.
 
-For graph execution, construct `GRLLM` with the canonical engine configuration
-above, selecting `gr.constraint_table.backend: npu`, and set these Beam fields
-before engine initialization:
+For graph execution with a constraint table, construct `GRLLM` with the
+catalog configuration above and set these Beam fields before engine
+initialization:
 
 ```yaml
 gr:
+  beam_batch_sizes: [1, 2, 4]
   beam_graph_enabled: true
   decode_graph_batch_size: 4
   decode_graph_widths: [64, 128]

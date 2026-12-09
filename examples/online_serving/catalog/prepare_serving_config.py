@@ -70,6 +70,7 @@ def prepare_serving_config(
         config = {
             "attention-config": {"backend": "CUSTOM"},
             "gr": {
+                "beam_batch_sizes": [1, 2, 4],
                 "beam_graph_enabled": True,
                 "worker_decision": True,
                 "beam_width": [128, 128, 128],

@@ -47,7 +47,7 @@ pytestmark = pytest.mark.npu_test
 _STEPS = 3
 # Each 127-token prompt plus the SID begin token occupies 128 Prefill tokens.
 # Four prompts fill max_num_batched_tokens=512 with chunked Prefill disabled.
-_SESSION_SIZES = (1, 3, 4)
+_SESSION_SIZES = (1, 2, 4)
 
 
 class SessionTraceWorkerExtension:

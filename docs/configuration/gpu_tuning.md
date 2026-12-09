@@ -105,6 +105,10 @@ vllm serve /path/to/model --gr --config gpu-tuning.yaml
 The `unset` removes the retired ModelRunner V1 override. vLLM 0.34.0 rejects
 any value other than `1` and warns that `1` is redundant.
 
+The example's `beam_batch_sizes: [4]` accepts only four-prompt Beam calls,
+including in eager mode. Add `1` for single requests or HTTP per-prompt
+fallback. See [batch admission](README.md#batch-sizes-and-token-budgets).
+
 Use the same startup YAML with the
 [offline GRLLM API](README.md#python) for synchronous batch measurements.
 See the [offline Beam example](../../examples/offline_inference/beam_search/README.md)
@@ -318,7 +322,7 @@ and inspect actual replay rather than inferring it from enabled settings.
 
 | Setting | Principle and tuning guidance |
 | --- | --- |
-| `gr.beam_batch_sizes` | Default `[1, 2, 4]`; increasing unique integers in 1..8. Defines CUDA graph batch sizes and eligible atomic multi-prompt HTTP batches. Separate HTTP requests are not combined automatically. Include production batch shapes and measure startup and graph memory. |
+| `gr.beam_batch_sizes` | Default `[1, 2, 4]`. Increasing unique integers in 1..8 specify allowed Beam session sizes and CUDA graph batch sizes. Include smaller final batches and measure startup and graph memory. |
 | `gr.beam_graph_enabled` | Default true, permits Beam Decode graph capture and replay. Captured batch and Beam geometry must match. Compare against eager execution for diagnosis, and record actual Decode replay. |
 | `gr.prefill_graph_enabled` | Default true, permits Prefill graph capture and replay. Check actual FULL, PIECEWISE and eager dispatch. |
 | `gr.prefill_token_buckets` | Packaged default grid covers 128..8192 in steps of 128 scheduled batch tokens, subject to admission capacity. A finer grid can reduce padding and improve hits, while more captures consume memory and startup time. `null` uses the native capture sizes. An explicitly empty native list remains empty. |

@@ -19,7 +19,7 @@ results cover their recorded vendor runtime.
 | Catalog-constrained Beam (constraint table) | Supported | Supported | [Configure a constraint table](../configuration/README.md#constraint-table) |
 | Full-vocabulary Beam without a catalog | Supported | Supported within the NPU execution limits | [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
 | Dynamic Beam widths | Supported | Supported with or without a table | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
-| Independent per-parent candidate widths | Supported | Supported with a constraint table | [Beam settings](../configuration/README.md#beam-settings) |
+| Independent per-parent candidate widths | Supported | Native V2 supports them with or without a table. The vLLM-Ascend backend requires a table. | [Beam settings](../configuration/README.md#beam-settings) |
 | Beam Decode graphs | Supported | FULL replay for eligible captures | [CUDA ModelRunner V2](../design/module/model_runner_v2.md), [Ascend capture and fallback](../design/feature/npu_decode_execution.md#decode-graph-capture) |
 | Prefill graphs | Supported; explicit capture configuration | Opt-in BSND Prefill graphs | [Prefill capture](../design/feature/cuda_prefill_graph.md), [BSND Prefill](../design/feature/npu_prefill_bsnd.md) |
 | Asynchronous scheduling | Supported | Supported | [Configuration](../configuration/README.md#asynchronous-scheduling) |

@@ -24,8 +24,12 @@ The offline library, HTTP and gRPC accept Beam requests.
 | Entry point | Submission unit |
 | --- | --- |
 | `GRLLM.beam_search()` | One logical Beam batch. |
-| HTTP `POST /v1/completions` with `use_beam_search` | One Beam batch for an eligible non-streaming prompt list when its count is in `gr.beam_batch_sizes` and capacity and request checks pass. The fallback opens independent Beam sessions for each prompt. |
+| HTTP `POST /v1/completions` with `use_beam_search` | One Beam batch for eligible non-streaming prompt lists. A listed batch can fall back to per-prompt sessions only if the list also allows 1. |
 | gRPC `VllmEngine.GenerateBatch` | One logical Beam batch. |
+
+All three entrypoints require the original prompt count to appear in
+[`gr.beam_batch_sizes`](../configuration/README.md#batch-sizes-and-token-budgets).
+This applies to all backends and graph modes before dispatch.
 
 A batch may contain several prompts. Each prompt keeps its own candidate
 history and result.

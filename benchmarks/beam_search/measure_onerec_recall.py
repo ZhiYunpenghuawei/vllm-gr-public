@@ -70,7 +70,7 @@ def recall_runtime_prefill_buckets(
 def recall_gr_config(
     *,
     beam_width: int,
-    batch_size: int,
+    batch_sizes: list[int],
     buckets: list[int],
     artifact: Path,
     artifact_digest: str,
@@ -83,7 +83,7 @@ def recall_gr_config(
         "max_decode_steps": 3,
         "beam_graph_enabled": True,
         "worker_decision": True,
-        "beam_batch_sizes": [batch_size],
+        "beam_batch_sizes": batch_sizes,
         "constraint_mode": "table",
         "constraint_table": {
             "backend": device,
@@ -96,7 +96,7 @@ def recall_gr_config(
     if device == "npu":
         config.update(
             npu_decode_execution="xllm",
-            decode_graph_batch_size=batch_size,
+            decode_graph_batch_size=max(batch_sizes),
             decode_graph_widths=[beam_width],
             prefill_graph_enabled=False,
         )
@@ -640,7 +640,9 @@ def main():
         )
         config = recall_gr_config(
             beam_width=args.n,
-            batch_size=args.batch_size,
+            batch_sizes=sorted(
+                {end - start for item in prepared for start, end in item["batches"]}
+            ),
             buckets=runtime_buckets,
             artifact=artifact,
             artifact_digest=artifact_digest,

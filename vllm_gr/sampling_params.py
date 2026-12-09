@@ -30,12 +30,11 @@ class BeamSearchParams(
     # historical "fill"; the Constraint Table backend rejects an explicit
     # value because candidate validity is enforced in the Worker.
     catalog_strategy: str | None = None
-    # CUDA/NPU V1. Each entry is the number of winners retained after that
-    # generated token; beam_width remains the fixed storage capacity.
+    # Winners retained per prompt at each step. beam_width is the engine capacity.
     dynamic_beam_widths: list[int] | None = None
     result_width: int | None = None
-    # CUDA V1 only. Per-parent candidate count for each generated token.
-    # When omitted, the historical K=W behavior is preserved.
+    # Candidate limit per parent at each step. If omitted, the request inherits
+    # the configured candidate policy, including any varying per-step limits.
     per_parent_beam_widths: list[int] | None = None
 
     def __post_init__(self) -> None:

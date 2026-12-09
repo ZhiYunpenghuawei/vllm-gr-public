@@ -160,7 +160,10 @@ width is captured only when all of the following hold:
 - `gr.decode_graph_batch_size` fits the Beam execution batch limit, and that
   request count times the width fits `max-num-batched-tokens`.
 
-Startup captures use the exact request count `gr.decode_graph_batch_size`.
+The vendor graph manager captures the exact request count
+`gr.decode_graph_batch_size`. Requests must still match
+[`gr.beam_batch_sizes`](../../configuration/README.md#batch-sizes-and-token-budgets)
+before graph selection. Capture cannot enable a new request count.
 The widths are the engine Beam width plus any extra widths in
 `gr.decode_graph_widths`, so a dynamic Beam schedule can capture additional
 exact Decode input widths. Each captured graph owns a suffix KV bank sized

@@ -284,13 +284,14 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     artifact = tmp_path / "catalog.safetensors"
     options = recall_gr_config(
         beam_width=128,
-        batch_size=4,
+        batch_sizes=[1, 2, 4],
         buckets=buckets,
         artifact=artifact,
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
     )
     config = gr_config_from_mapping({"gr": options, "attention-config": {"backend": "CUSTOM"}})
+    assert config.deployment.beam_batch_sizes == (1, 2, 4)
     assert config.deployment.candidate_width == config.deployment.beam_width == (128, 128, 128)
     assert str(config.deployment.prefill_kv_bound) == profile["prefill_kv_bound"]
     assert config.deployment.prefill_token_buckets == tuple(buckets)
