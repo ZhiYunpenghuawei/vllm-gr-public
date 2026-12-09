@@ -93,13 +93,12 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     legacy = type(
         "NPUPlatform",
         (Platform,),
-        {"_enum": PlatformEnum.OOT, "device_type": "npu", "__module__": "vllm_ascend.platform"},
+        {"_enum": PlatformEnum.OOT, "device_type": "npu", "__module__": "third_party_npu.platform"},
     )()
     monkeypatch.setattr(vllm_platforms, "current_platform", legacy)
     with pytest.raises(UnsupportedBackendError, match="No GR integration"):
         platforms.get_current_gr_platform()
     monkeypatch.setattr(vllm_platforms, "current_platform", original)
-    assert platforms.ascend_platform_plugin() is None
     assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr_platform.AscendGRPlatform")
     config = SimpleNamespace(
         additional_config={},
@@ -129,14 +128,17 @@ def test_platform_limits_and_eager_stage_receipts(
     from vllm_gr.config import GRConfig
 
     config = SimpleNamespace(
-        additional_config={"ascend_gr": {"decode_graph_widths": [2, 4]}},
+        additional_config={},
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128)
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     GRConfig(
-        beam_max_width=4, beam_max_decode_steps=3, beam_graph_enabled=False
+        beam_max_width=4,
+        beam_max_decode_steps=3,
+        beam_graph_enabled=False,
+        beam_graph_widths=(2, 4),
     ).write_to_vllm_config(config)
     platform = v.AscendGRPlatform()
     platform.check_and_update_gr_config(config)
@@ -148,7 +150,7 @@ def test_platform_limits_and_eager_stage_receipts(
         "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
     )
     assert platform.get_attention_execution().__name__ == "vllm_gr.platforms.npu.ops.xattention"
-    assert v.resolve_options(config) == {"decode_graph_widths": [2, 4]}
+    assert v.resolve_options(config)["decode_graph_widths"] == (2, 4)
 
     calls = []
     ops: Any = ModuleType("custom_ops_lib")
@@ -717,46 +719,46 @@ def test_prompt_table_refresh_only_when_physical_mapping_changes(native: SimpleN
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
-    from vllm_gr.config import GRConfig
+    from vllm_gr.config import GRConfig, gr_config_from_mapping
 
     config = SimpleNamespace(additional_config={})
     GRConfig(beam_max_width=4, beam_max_decode_steps=3).write_to_vllm_config(config)
-    assert native.resolve_options(config) == {}
-    valid = {
+    assert native.resolve_options(config) == {
+        "sid_stage_vocab": False,
+        "stage_lm_head": False,
+        "decode_graph_widths": (),
+        "bsnd_capture_specs": "",
+    }
+    gr_config_from_mapping(
+        {
+            "gr": {
+                "beam_width": [4, 4, 4],
+                "candidate_width": [4, 4, 4],
+                "worker_decision": True,
+                "constraint_mode": "none",
+                "sid_stage_vocab": True,
+                "npu_stage_lm_head": True,
+                "decode_graph_widths": [2, 4],
+                "npu_bsnd_capture_specs": "128,1",
+            }
+        }
+    ).write_to_vllm_config(config)
+    config.additional_config["ascend_gr"] = {"enable_static_kernel": True}
+    assert native.resolve_options(config) == {
         "sid_stage_vocab": True,
         "stage_lm_head": True,
-        "decode_graph_widths": [2, 4],
+        "decode_graph_widths": (2, 4),
         "bsnd_capture_specs": "128,1",
+        "enable_static_kernel": True,
     }
-    config.additional_config["ascend_gr"] = valid
-    assert native.resolve_options(config) == valid
     for options, message in (
-        ({"sid_stage_vocab": 1}, "must be booleans"),
-        ({"stage_lm_head": True}, "needs a constraint or SID"),
-        ({"decode_graph_widths": [5]}, "within Beam capacity"),
-        ({"bsnd_capture_specs": []}, "must use T,B"),
+        ({"enable_static_kernel": 1}, "must be booleans"),
+        ({"sid_stage_vocab": True}, "Unknown Ascend"),
         ({"unknown": True}, "Unknown Ascend"),
     ):
         config.additional_config["ascend_gr"] = options
         with pytest.raises(ValueError, match=message):
             native.resolve_options(config)
-
-
-@pytest.mark.parametrize("mode", [None, "xllm", "cascade"])  # type: ignore[misc]
-def test_native_decode_mode_admission(native: SimpleNamespace, mode: str | None) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.config.models import NPUDecodeExecution
-
-    config = SimpleNamespace(additional_config={})
-    GRConfig(
-        beam_max_width=4,
-        npu_decode_execution=NPUDecodeExecution(mode) if mode is not None else None,
-    ).write_to_vllm_config(config)
-    if mode == "cascade":
-        with pytest.raises(ValueError, match="supports only XAttention"):
-            native.resolve_options(config)
-    else:
-        assert native.resolve_options(config) == {}
 
 
 def test_check_env_accepts_native_npu(

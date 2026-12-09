@@ -22,14 +22,8 @@ OPTIONS_KEY = "ascend_gr"
 def resolve_options(config):
     """Resolve Ascend-only options from native additional_config."""
     gr = GRConfig.from_vllm_config(config)
-    if gr.npu_decode_execution == "cascade":
-        raise ValueError("Native Ascend V2 supports only XAttention (xllm)")
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if not isinstance(options, Mapping) or options.keys() - {
-        "sid_stage_vocab",
-        "stage_lm_head",
-        "decode_graph_widths",
-        "bsnd_capture_specs",
         "enable_static_kernel",
         "enable_super_kernel",
     }:
@@ -37,35 +31,24 @@ def resolve_options(config):
     if any(
         type(options.get(key, False)) is not bool
         for key in (
-            "sid_stage_vocab",
-            "stage_lm_head",
             "enable_static_kernel",
             "enable_super_kernel",
         )
     ):
         raise ValueError("Ascend backend switches must be booleans")
-    widths = options.get("decode_graph_widths", ())
-    if not isinstance(widths, (list, tuple)) or any(
-        type(width) is not int
-        or width < 1
-        or gr.beam_max_width is None
-        or width > gr.beam_max_width
-        for width in widths
-    ):
-        raise ValueError("decode_graph_widths must be positive and within Beam capacity")
-    if len(set(widths) | {gr.beam_max_width}) > 8:
-        raise ValueError("At most eight Beam graph widths may be captured")
-    if not isinstance(options.get("bsnd_capture_specs", ""), str):
-        raise ValueError("bsnd_capture_specs must use T,B;T,B format")
     table = runtime_constraint_table(gr)
     canonical = table is not None and table.enabled
-    if options.get("sid_stage_vocab") and canonical:
+    if gr.beam_sid_stage_vocab and canonical:
         raise ValueError("SID family selection is for unconstrained Beam")
-    if options.get("stage_lm_head") and not (canonical or options.get("sid_stage_vocab")):
-        raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
-    if options.get("sid_stage_vocab") and gr.beam_max_decode_steps > 3:
+    if gr.beam_sid_stage_vocab and gr.beam_max_decode_steps > 3:
         raise ValueError("SID stage vocabulary supports at most three selection stages")
-    return dict(options)
+    return {
+        **options,
+        "sid_stage_vocab": gr.beam_sid_stage_vocab,
+        "stage_lm_head": gr.deployment.npu_stage_lm_head and (canonical or gr.beam_sid_stage_vocab),
+        "decode_graph_widths": gr.beam_graph_widths or (),
+        "bsnd_capture_specs": gr.deployment.npu_bsnd_capture_specs,
+    }
 
 
 class AscendGRPlatform(GRPlatform, AscendPlatform):
@@ -73,6 +56,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     backend_id = "ascend"
     canonical_constraint_backend = "platform"
     beam_attention_backend_cls = "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+    requires_beam_attention = True
     default_use_v2_model_runner = True
     default_worker_decision = True
     supports_unconstrained = True
@@ -86,6 +70,22 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
+
+    def validate_gr_request(self, config, request) -> None:
+        if request is None or request.beam_params.per_parent_beam_widths is None:
+            return
+        table = runtime_constraint_table(GRConfig.from_vllm_config(config))
+        if (
+            table is not None
+            and table.enabled
+            and table.max_top_k is not None
+            and max(request.beam_params.per_parent_beam_widths) > table.max_top_k
+        ):
+            from vllm_gr.platforms.errors import GRDeviceRequestError
+
+            raise GRDeviceRequestError(
+                f"per_parent_beam_widths exceed constraint table max_top_k={table.max_top_k}"
+            )
 
     def validate_user_kv_startup(self, config) -> None:
         from .user_kv import validate_ascend_user_kv_startup

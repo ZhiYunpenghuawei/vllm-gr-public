@@ -43,6 +43,7 @@ class GRPlatform(Platform):
     plugin_distribution: str | None = None
     vendor_distribution: str | None = None
     beam_attention_backend_cls: str | None = None
+    requires_beam_attention = False
     canonical_constraint_backend = "platform"
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
@@ -83,8 +84,7 @@ class GRPlatform(Platform):
             constraint_backend=self.canonical_constraint_backend,
             runner_generation=(
                 "v2"
-                if self.device_type in ("cuda", "npu")
-                or getattr(config, "use_v2_model_runner", False)
+                if self.device_type == "cuda" or getattr(config, "use_v2_model_runner", False)
                 else "v1"
             ),
             local_kv_heads=None,

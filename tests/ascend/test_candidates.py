@@ -28,9 +28,9 @@ from vllm_gr.platforms.npu.candidates import (
     select_unconstrained_candidates,
 )
 
-pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
-
+@pytest.mark.l1
+@pytest.mark.cpu_test
 def test_unconstrained_candidates_normalize_over_full_finite_vocab() -> None:
     logits = torch.tensor([[1.0, 3.0, 3.0, -2.0, float("nan")], [float("inf")] * 5])
     result = select_unconstrained_candidates(logits, torch.tensor([0.0, 1.0]), 6)
@@ -41,6 +41,8 @@ def test_unconstrained_candidates_normalize_over_full_finite_vocab() -> None:
     assert torch.isneginf(result.logprobs[~result.valid_mask]).all()
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("temperature", [1e-40, 3e38])  # type: ignore[misc]
 def test_unconstrained_extreme_temperatures_keep_finite_maximum(temperature: float) -> None:
     logits = torch.tensor([[2.0, 1.0, 2.0, -3e38]], dtype=torch.float32)
@@ -63,6 +65,8 @@ class _SIDTokenizer:
         }
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
 def test_sid_stage_projection_and_full_logits_match_without_padding_mass() -> None:
     vocab = build_sid_stage_vocab(_SIDTokenizer(), 16, "cpu")
     assert [ids.tolist() for ids in vocab.stage_token_ids] == [[6, 11], [2], [3, 4, 8]]
@@ -170,6 +174,8 @@ def _fused_candidate_set_op(
     return token_ids, logprobs
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
 def test_root_rebasing_keeps_artifact_immutable() -> None:
     table = _table()
     before = tuple(getattr(table, name).tobytes() for name in table.tensor_names)
@@ -183,6 +189,8 @@ def test_root_rebasing_keeps_artifact_immutable() -> None:
     assert tuple(getattr(table, name).tobytes() for name in table.tensor_names) == before
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("step", [0, 1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("broadcast_temperature", [False, True])  # type: ignore[misc]
@@ -256,6 +264,8 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
     assert backend.state is BackendState.CLOSED
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
 def test_host_routing_ignores_device_root_metadata() -> None:
     backend = AscendConstraintBackend(
         _table(),
@@ -276,5 +286,45 @@ def test_host_routing_ignores_device_root_metadata() -> None:
         output = backend.select_for_rows(torch.zeros(2, 512), metadata, (0, 1))
         assert output.token_ids[0, output.valid_mask[0]].tolist() == [101, 211]
         assert output.token_ids[1, output.valid_mask[1]].tolist() == [0, 451]
+    finally:
+        backend.close()
+
+
+@pytest.mark.l2
+@pytest.mark.npu_test
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype) -> None:
+    import torch_npu  # noqa: F401
+
+    device = torch.device("npu:0")
+    backend = AscendConstraintBackend(_table(), device=device, max_top_k=4, max_rows=2, dtype=dtype)
+    prefixes = torch.tensor([[11, 7, 0], [11, 7, 0]], dtype=torch.int32)
+    temperatures = torch.tensor([0.5, 1.0])
+    row = torch.arange(512, dtype=torch.float32) / 64
+    logits = torch.stack((row, -row)).to(dtype)
+    roots = (0, 1)
+    try:
+        backend.prepare_stage_vocab(False)
+        for step in range(3):
+            result = backend.select_for_rows(
+                logits.to(device),
+                ConstraintMetadata(
+                    prefixes.to(device),
+                    temperatures.to(device),
+                    step,
+                    4,
+                    torch.tensor(roots, dtype=torch.int32, device=device),
+                ),
+                roots,
+            )
+            for i, root in enumerate(roots):
+                ids = _allowed_ids(root, prefixes[i].tolist(), step)
+                scores = (logits[i, ids].float() / temperatures[i]).log_softmax(dim=-1)
+                order = scores.argsort(descending=True)
+                assert result.valid_mask[i].sum().item() == len(ids)
+                assert result.token_ids[i, : len(ids)].tolist() == [ids[j] for j in order]
+                torch.testing.assert_close(
+                    result.logprobs[i, : len(ids)].cpu(), scores[order], atol=2e-3, rtol=2e-3
+                )
     finally:
         backend.close()

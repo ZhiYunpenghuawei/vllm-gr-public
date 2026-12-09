@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -66,30 +64,7 @@ def _logical_output(ids=(), *, rejected=False):
     output = ModelRunnerOutput(
         req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
     )
-    # The GR core's 0.30 accounting interface still names this lookup;
-    # native vLLM 0.34 constructs it from req_ids at the scheduler boundary.
-    output.req_id_to_index = {rid: index for index, rid in enumerate(ids)}
     return output
-
-
-def _validation_frame(frame):
-    """View the 0.34 native schedule through GR's current shared validator.
-
-    There is no resumed-request path in this owned runner. Keep the small
-    schema bridge local until the upstream GR 0.34 migration lands.
-    """
-    cached = frame.scheduled_cached_reqs
-    return SimpleNamespace(
-        gr_stage_metadata=getattr(frame, GR_STAGE_OUTPUT_ATTR),
-        num_scheduled_tokens=frame.num_scheduled_tokens,
-        total_num_scheduled_tokens=frame.total_num_scheduled_tokens,
-        scheduled_new_reqs=frame.scheduled_new_reqs,
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=cached.req_ids,
-            num_computed_tokens=cached.num_computed_tokens,
-            resumed_req_ids=(),
-        ),
-    )
 
 
 class AscendBeamExecution:
@@ -196,9 +171,8 @@ class AscendBeamExecution:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        validation = _validation_frame(frame)
-        session = self.session or validate_dispatch_session(validation)
-        (metadata,) = validate_dispatch_step(validation, session, previous=self.previous)
+        session = self.session or validate_dispatch_session(frame)
+        (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
