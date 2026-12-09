@@ -29,6 +29,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     admission_rejected,
 )
 from vllm_gr.v1.engine.core_socket import process_input_sockets as process_input_sockets
+from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 
 logger = init_logger(__name__)
 
@@ -167,7 +168,7 @@ def _admit_gr_session(self, batch_request) -> None:
             # replaces stop_token_ids below; it never mutates the original list.
             # The Worker separately detaches every mutable field it retains.
             owned_request.sampling_params = copy(engine_request.sampling_params)
-            preprocessed_batch.append(self.preprocess_add_request(owned_request))
+            preprocessed_batch.append(preprocess_gr_prompt(self, owned_request))
     except (GRAdmissionError, GRDeviceRequestError) as error:
         # Device-specific request limits have the same answerable rejection
         # contract as shared validation. Deployment faults still use the
