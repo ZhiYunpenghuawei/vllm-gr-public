@@ -30,10 +30,13 @@ def resolve_options(config):
         "stage_lm_head",
         "decode_graph_widths",
         "bsnd_capture_specs",
+        "enable_static_kernel",
+        "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    if type(options.get("stage_lm_head", False)) is not bool:
-        raise ValueError("Ascend stage_lm_head must be a boolean")
+    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+        if type(options.get(key, False)) is not bool:
+            raise ValueError(f"Ascend {key} must be a boolean")
     widths = options.get("decode_graph_widths", ())
     if not isinstance(widths, (list, tuple)) or any(
         type(width) is not int
@@ -81,9 +84,16 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
-        gr = GRConfig.from_vllm_config(config)
-        if gr.beam_graph_active or gr.user_kv.enabled:
-            raise ValueError("Native Ascend currently supports eager Beam execution only")
+
+    def validate_user_kv_startup(self, config) -> None:
+        from .user_kv import validate_ascend_user_kv_startup
+
+        validate_ascend_user_kv_startup(config)
+
+    def get_user_kv_graph_policy(self, executor):
+        from .user_kv import load_ascend_user_kv_graph_policy
+
+        return load_ascend_user_kv_graph_policy(executor)
 
     def validate_gr_request(self, config, request) -> None:
         if request is None:

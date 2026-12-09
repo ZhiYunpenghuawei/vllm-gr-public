@@ -294,6 +294,7 @@ patches:
   activation: Ascend GR runtime initialization and Ascend Worker device initialization
   validator_or_test:
   - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
   process_roles:
   - main
   - engine_core

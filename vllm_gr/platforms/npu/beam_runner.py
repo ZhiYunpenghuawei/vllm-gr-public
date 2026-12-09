@@ -463,6 +463,8 @@ class AscendBeamExecution:
                 candidates.logprobs,
                 candidates.valid_mask,
                 is_last=metadata.is_last_stage,
+                track_parents=metadata.output_options.include_parent_beam_indices,
+                mask_candidates=self._active_backend is not None,
             )
         else:
             self.beams, parents = advance_beams(
@@ -507,6 +509,7 @@ class AscendBeamExecution:
         # bits without converting integer metadata through floating point.
         fields = [result.sequences.to(torch.int32)]
         if options.include_parent_beam_indices:
+            assert result.parent_history is not None
             fields.append(result.parent_history.to(torch.int32))
         if options.include_cumulative_logprob or stop_aware:
             fields.append(result.scores.view(torch.int32).unsqueeze(-1))

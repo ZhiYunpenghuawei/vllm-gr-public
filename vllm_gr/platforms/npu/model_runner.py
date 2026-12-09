@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
+    from .acl_graph import AscendGraphManager
     from .attention import AscendAttentionMetadata, BeamDecodeMetadata
     from .beam_runner import AscendBeamExecution
     from .ops.beam_kernel import BeamAdvanceWorkspace
@@ -34,6 +35,15 @@ if TYPE_CHECKING:
 class EagerStepOutput:
     req_ids: tuple[str, ...]
     logits: torch.Tensor | None
+
+
+def _weight_storage_signature(model):
+    if not isinstance(model, torch.nn.Module):
+        return None
+    return tuple(
+        (name, tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
+        for name, tensor in (*model.named_parameters(), *model.named_buffers())
+    )
 
 
 class AscendModelRunner:
@@ -51,7 +61,7 @@ class AscendModelRunner:
         self.candidate_workspace: CandidateWorkspace | None = None
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
-        self.graph_manager = None
+        self.graph_manager: AscendGraphManager | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -189,6 +199,9 @@ class AscendModelRunner:
                 else max(ids.numel() for ids in sid_vocab.stage_token_ids)
             )
         self.initialize_postprocessing_workspace(gr, candidate_vocab)
+        from .acl_graph import AscendGraphManager
+
+        self.graph_manager = AscendGraphManager(self, gr, options)
         initialize_gr_attention(self)
 
     def capture_startup_graphs(self):
@@ -253,20 +266,37 @@ class AscendModelRunner:
         if self.beam_execution is not None:
             self.beam_execution.assert_drained()
         self._weights_valid = False
-        if self.graph_manager is not None:
-            self.graph_manager.close()
+        graphs = self.graph_manager
+        signature = None
+        if graphs is not None:
+            options = getattr(graphs, "options", {})
+            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+                signature = _weight_storage_signature(self.model)
+            if signature is None:
+                graphs.close()
+            else:
+                self.synchronize()
         # Native reload keeps model parameter storage stable. Compiled FX
         # fragments receive live weights (never frozen), so their structural
         # cache remains valid; GR projections and prompt KV are refreshed
         # through the existing reload lifecycle.
-        reload_weights(
-            self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
-        )
-        if self.beam_execution is not None:
-            self.beam_execution.refresh_projection_weights()
-        self.synchronize()
-        self.requests.clear()
-        self.capture_startup_graphs()
+        try:
+            reload_weights(
+                self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
+            )
+            if self.beam_execution is not None:
+                self.beam_execution.refresh_projection_weights()
+            self.synchronize()
+            self.requests.clear()
+            if signature is None or signature != _weight_storage_signature(self.model):
+                if signature is not None:
+                    assert graphs is not None
+                    graphs.close()
+                self.capture_startup_graphs()
+        except BaseException:
+            if graphs is not None and signature is not None:
+                graphs.close()
+            raise
         self._weights_valid = True
 
     def prepare_inputs(self, scheduler_output, *, decode_token_ids):
@@ -364,7 +394,8 @@ class AscendModelRunner:
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
-        cache = PagedKVCache(config, self.device)
+        extra_blocks = self.graph_manager.extra_blocks if self.graph_manager is not None else 0
+        cache = PagedKVCache(config, self.device, extra_blocks=extra_blocks)
         bind_kv_cache_to_layers(
             cache.caches, self.vllm_config.compilation_config.static_forward_context
         )
@@ -377,7 +408,9 @@ class AscendModelRunner:
             self._causal_mask = create_causal_mask(self.device)
         return self._causal_mask
 
-    def _forward_hidden(self, input_ids, position_ids, metadata):
+    def _forward_hidden(
+        self, input_ids, position_ids, metadata, *, piecewise=None, compile_only=False
+    ):
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
@@ -386,6 +419,12 @@ class AscendModelRunner:
         slot_mapping = (
             dict.fromkeys(names, metadata.slot_mapping) if metadata.slot_mapping is not None else {}
         )
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        piecewise_mode = getattr(CUDAGraphMode, "PIECEWISE", None)
+        use_piecewise = (
+            piecewise_mode is not None
+            and getattr(compilation, "cudagraph_mode", None) == piecewise_mode
+        )
         with (
             torch.inference_mode(),
             set_current_vllm_config(self.vllm_config),
@@ -393,7 +432,11 @@ class AscendModelRunner:
                 attn_metadata,
                 self.vllm_config,
                 num_tokens=len(input_ids),
-                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+                if piecewise is not None
+                else CUDAGraphMode.NONE,
+                batch_descriptor=piecewise,
+                skip_compiled=use_piecewise and piecewise is None and not compile_only,
                 slot_mapping=slot_mapping,
             ),
         ):
