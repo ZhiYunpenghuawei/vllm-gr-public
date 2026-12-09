@@ -101,8 +101,7 @@ def npu_platform_plugin() -> str | None:
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
     "rocm": rocm_platform_plugin,
-    "ascend": ascend_platform_plugin,
-    "native_ascend": npu_platform_plugin,
+    "ascend": npu_platform_plugin,
     "musa": musa_platform_plugin,
 }
 

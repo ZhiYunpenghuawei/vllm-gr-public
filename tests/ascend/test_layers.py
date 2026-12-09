@@ -113,6 +113,7 @@ def test_dense_layers_against_cpu_reference(dtype: torch.dtype) -> None:
     cache_npu = cache.to(device)
     rope = SimpleNamespace(
         head_size=128,
+        rotary_dim=128,
         is_neox_style=True,
         _match_cos_sin_cache_dtype=lambda tensor: cache_npu,
     )

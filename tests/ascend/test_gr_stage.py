@@ -85,6 +85,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
 
     from vllm_gr import platforms
     from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms.errors import UnsupportedBackendError
 
     original = native.AscendGRPlatform.native_platform_type()
     for name in ("_current_gr_platform", "_native_platform", "_vendor_platform"):
@@ -95,10 +96,8 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
         {"_enum": PlatformEnum.OOT, "device_type": "npu", "__module__": "vllm_ascend.platform"},
     )()
     monkeypatch.setattr(vllm_platforms, "current_platform", legacy)
-    assert platforms.ascend_platform_plugin() == (
-        "vllm_gr.platforms.ascend.platform.AscendGRPlatform"
-    )
-    assert platforms.npu_platform_plugin() is None
+    with pytest.raises(UnsupportedBackendError, match="No GR integration"):
+        platforms.get_current_gr_platform()
     monkeypatch.setattr(vllm_platforms, "current_platform", original)
     assert platforms.ascend_platform_plugin() is None
     assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr_platform.AscendGRPlatform")
@@ -758,3 +757,24 @@ def test_native_decode_mode_admission(native: SimpleNamespace, mode: str | None)
             native.resolve_options(config)
     else:
         assert native.resolve_options(config) == {}
+
+
+def test_check_env_accepts_native_npu(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from argparse import Namespace
+
+    import vllm.platforms
+
+    from vllm_gr import platforms
+    from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+    from vllm_gr.platforms.npu.platform import AscendPlatform
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", AscendPlatform())
+    monkeypatch.setattr(
+        platforms,
+        "get_current_gr_platform",
+        lambda: SimpleNamespace(check_cli_environment=lambda: {"platform": "ascend"}),
+    )
+    CheckEnvSubcommand.cmd(Namespace(npu=True))
+    assert "platform: ascend" in capsys.readouterr().out

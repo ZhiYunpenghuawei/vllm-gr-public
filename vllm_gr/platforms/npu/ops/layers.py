@@ -78,6 +78,22 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         positions = positions.flatten()
         rows = positions.shape[0]
         cache = self._match_cos_sin_cache_dtype(query)
+        if (
+            not torch.compiler.is_compiling()
+            and self.is_neox_style
+            and self.head_size == 128
+            and self.rotary_dim == 128
+            and query.device.type == "npu"
+            and query.dtype in (torch.float16, torch.bfloat16)
+            and key.dtype == query.dtype
+            and rows > 0
+        ):
+            from ..runtime import is_a2_soc
+
+            if is_a2_soc(torch.npu.get_soc_version()):
+                from .rope import neox_rope_a2
+
+                return neox_rope_a2(query, key, positions, cache)
         q, k = torch_npu.npu_mrope(
             positions,
             query.contiguous().view(rows, -1),
