@@ -181,7 +181,7 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         config.update(
             constraint_mode="table",
             constraint_table={
-                "backend": "npu",
+                "backend": "platform",
                 "max_top_k": _BEAM_WIDTH,
                 "path": str(work_dir / "onerec_npu_sessions.safetensors"),
                 "format": "constraint_table_v1",

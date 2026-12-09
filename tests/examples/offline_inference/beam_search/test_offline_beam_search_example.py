@@ -33,12 +33,11 @@ def _cli_args(tmp_path: Path) -> list[str]:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
 def test_npu_missing_catalog_explains_preparation_before_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + mode)
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path))
 
     def unexpected_run(*args: Any, **kwargs: Any) -> None:
         pytest.fail("A missing catalog must not start inference or fall back to unconstrained Beam")
@@ -66,6 +65,8 @@ def test_missing_input_matching_catalog_reports_the_input(
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
     missing = tmp_path / "catalog.json"
     argv = _cli_args(tmp_path) + mode
+    if mode:
+        argv[argv.index("--constraint-backend") + 1] = "cuda"
     argv[argv.index(argument) + 1] = str(missing)
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(FileNotFoundError) as exc:
@@ -73,6 +74,7 @@ def test_missing_input_matching_catalog_reports_the_input(
     assert exc.value.args == (missing,)
 
 
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "options,message",
     [
@@ -84,9 +86,11 @@ def test_missing_input_matching_catalog_reports_the_input(
         (["--result-width", "0"], "last-stage-width"),
         (["--constraint-backend", "cuda", "--dynamic-beam-widths", "8,4,2"], "NPU backend"),
         (["--constraint-backend", "cuda", "--result-width", "2"], "NPU backend"),
+        (["--enable-thinking"], "Beam Search only"),
+        (["--cot"], "Beam Search only"),
     ],
 )
-def test_dynamic_beam_cli_rejects_invalid_options(
+def test_beam_cli_rejects_invalid_options(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
@@ -101,9 +105,10 @@ def test_dynamic_beam_cli_rejects_invalid_options(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend,mode", [("npu", []), ("cuda", []), ("cuda", ["--cot"])]
+)
 def test_constrained_example_rejects_incomplete_sid_at_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -119,8 +124,9 @@ def test_constrained_example_rejects_incomplete_sid_at_cli(
     assert exc.value.code == 2
     assert "requires --generated-steps 3" in capsys.readouterr().err
 
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
-    assert example.parse_args().generated_steps == steps
+    if backend == "cuda" and not mode:
+        monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
+        assert example.parse_args().generated_steps == steps
 
 
 @pytest.mark.parametrize("with_catalog", [True, False])  # type: ignore[misc]
@@ -234,6 +240,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     report = json.loads(output_path.read_text())
     assert config["constraint_mode"] == ("table" if with_catalog else "none")
     if with_catalog:
+        assert config["constraint_table"]["backend"] == "platform"
         assert artifact_builds == [(tmp_path, tmp_path / "catalog.json", artifact_path)]
         assert report["catalog"] == str(tmp_path / "catalog.json")
         assert report["prompt"] == str(tmp_path / "prompt.txt")

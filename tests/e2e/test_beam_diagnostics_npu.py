@@ -135,10 +135,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
 
     owner = SimpleNamespace(execute=execute)
     runtime.beam_execution = owner
-    runner = SimpleNamespace(
-        _gr_ascend_beam=runtime, model_config=SimpleNamespace(enforce_eager=False)
-    )
-    probe = NPUV2BeamTrace(runner, capture_prefill_inputs=True)
+    runtime.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+    probe = NPUV2BeamTrace(runtime, capture_prefill_inputs=True)
     metadata = SimpleNamespace(
         session_init=None,
         session_id="batch",

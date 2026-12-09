@@ -61,6 +61,7 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
         "ops/npu/op.py",
         "platforms/npu/ops/beam_kernel.py",
         "platforms/npu/ops/candidate_topk.py",
+        "platforms/npu/ops/qkv_kernel.py",
         "v1/worker/cuda/beam_final_output.py",
     ):
         filename = f"vllm_gr/{kernel}"

@@ -74,7 +74,8 @@ def test_runtime_patch_order_preserves_ascend_initialization(
     import vllm_gr.patch as runtime_patch
     import vllm_gr.platforms as table
     from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_compat, spawn_patch
+    from vllm_gr.platforms.ascend import config_compat
+    from vllm_gr.platforms.npu import spawn_patch
 
     monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
     call_order: list[str] = []
@@ -296,7 +297,8 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
     from vllm.utils import system_utils
     from vllm.v1.executor import multiproc_executor
 
-    from vllm_gr.platforms.ascend import spawn_patch
+    from vllm_gr.platforms.npu import runtime, spawn_patch
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     upstream_calls: list[str] = []
 
@@ -306,7 +308,10 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
     monkeypatch.setattr(system_utils, "_maybe_force_spawn", upstream)
     monkeypatch.setattr(multiproc_executor, "_maybe_force_spawn", upstream)
 
-    assert spawn_patch.apply_npu_spawn_patch() is True
+    monkeypatch.setattr(runtime, "install_npu_allocator_compat", lambda: False)
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "15")
+    platform = AscendGRPlatform()
+    assert platform.prepare_gr_engine() == 1
     wrapped = system_utils._maybe_force_spawn
     assert multiproc_executor._maybe_force_spawn is wrapped
     assert hasattr(wrapped, "_vllm_gr_npu_spawn_original")
@@ -317,8 +322,12 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
     assert upstream_calls == ["upstream"]
     assert "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ
 
+    monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: True)
+    multiproc_executor._maybe_force_spawn()
+    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
+
     # Re-applying over the wrapped target must not stack another layer.
-    assert spawn_patch.apply_npu_spawn_patch() is False
+    assert platform.prepare_gr_engine() == 0
     assert system_utils._maybe_force_spawn is wrapped
 
     # A later native import can restore the directly imported executor alias.
@@ -332,7 +341,7 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
 def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_gr.platforms.ascend import spawn_patch
+    from vllm_gr.platforms.npu import spawn_patch
 
     monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: True)
     monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)

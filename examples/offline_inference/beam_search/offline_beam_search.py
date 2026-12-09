@@ -146,6 +146,8 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     args = parser.parse_args()
     if args.cot and args.enable_thinking:
         parser.error("--cot and --enable-thinking are separate modes; choose one")
+    if args.constraint_backend == "npu" and (args.enable_thinking or args.cot):
+        parser.error("Native Ascend supports Beam Search only, without --enable-thinking or --cot")
     if args.cot and args.cot_max_tokens <= 0:
         parser.error("--cot-max-tokens must be positive")
     if args.cot and args.catalog is None:
@@ -587,7 +589,6 @@ def run_thinking(args: argparse.Namespace) -> None:
         "candidate_width": None,
         "constraint_mode": "none",
     }
-    device_kwargs = {"block_size": 128} if args.constraint_backend == "npu" else {}
     print(
         f"mode=thinking batch_size={args.batch_size} input_tokens={len(prompt_ids)} "
         f"max_tokens={args.max_tokens}; ordinary LLM generation, constraints disabled"
@@ -605,7 +606,6 @@ def run_thinking(args: argparse.Namespace) -> None:
         max_num_seqs=max(4, args.batch_size),
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.execution == "eager",
-        **device_kwargs,
         **profiler_engine_kwargs(args),
     ) as llm:
 
@@ -751,7 +751,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         table_config = {
             "path": str(artifact_path.resolve()),
             "format": "constraint_table_v1",
-            "backend": args.constraint_backend,
+            "backend": "platform" if is_npu else args.constraint_backend,
             "max_top_k": max_candidates,
             "digests": {"artifact": artifact_digest, "tokenizer": tokenizer_digest},
         }
@@ -765,7 +765,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         "constraint_mode": "table" if table_config is not None else "none",
         "constraint_table": table_config,
     }
-    if getattr(args, "no_prefill_graph", False):
+    if (is_npu and args.execution == "eager") or getattr(args, "no_prefill_graph", False):
         beam_config["prefill_graph_enabled"] = False
     dynamic_widths = getattr(args, "dynamic_beam_widths", None)
     result_width = getattr(args, "result_width", None)

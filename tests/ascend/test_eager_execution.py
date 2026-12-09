@@ -293,6 +293,17 @@ def test_paged_fia_prefix_suffix_and_mixed_batch(
     assert native.calls[-1] == (1, 132)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])  # type: ignore[misc]
+def test_upload_ints_at_bulk_threshold(
+    native_attention: SimpleNamespace, dtype: torch.dtype
+) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    for size in (8191, 8192, 8193):
+        values = tuple(range(-1, size - 1))
+        actual = runner._upload_ints(values, dtype)
+        torch.testing.assert_close(actual, torch.tensor(values, dtype=dtype))
+
+
 def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> None:
     cache = make_cache(native_attention)
     tensor = cache.caches["layer"]
