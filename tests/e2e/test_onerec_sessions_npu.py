@@ -36,10 +36,9 @@ from tests.helpers.processes import stop_process_group
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
+from vllm_gr.platforms.npu.ops import xattention  # noqa: E402
 
-if not xattention.is_available():
-    pytest.skip("NPU XAttention operators are unavailable", allow_module_level=True)
+assert xattention.is_available(), "NPU XAttention operators are required"
 
 
 pytestmark = pytest.mark.npu_test
@@ -57,10 +56,9 @@ class SessionTraceWorkerExtension:
     _session_trace: NPUV2BeamTrace
 
     def check_session_released(self, request_ids: tuple[str, ...]) -> None:
-        runtime = self.model_runner._gr_ascend_beam
-        beam = runtime.beam_execution
+        beam = self.model_runner.beam_execution
         assert beam is not None and beam.session is None and not beam.request_ids
-        assert set(request_ids).isdisjoint(runtime.requests)
+        assert set(request_ids).isdisjoint(self.model_runner.requests)
 
     def session_trace_start(self) -> None:
         self._session_trace = NPUV2BeamTrace(self.model_runner)
@@ -153,6 +151,7 @@ def _run_session_case(
     first = events[0]
     assert first["session_id"] and len(set(first["session_items"])) == count, events
     for event in events:
+        assert event["enforce_eager"] and event["runtime_mode"] == "NONE", events
         assert event["session_id"] == first["session_id"], events
         assert event["owner_generation"] == first["owner_generation"], events
         assert event["request_ids"] == first["session_items"], events
@@ -173,8 +172,7 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
     vocab_size = AutoConfig.from_pretrained(model, trust_remote_code=True).vocab_size
     legal: set[tuple[int, int, int]] | None = None
     config: dict[str, Any] = {
-        "beam_only": True,
-        "beam_graph_enabled": False,
+        # Leave both graph flags at their defaults to exercise enforce_eager.
         "worker_decision": True,
         "beam_width": [_BEAM_WIDTH] * _STEPS,
         "max_decode_steps": _STEPS,

@@ -146,6 +146,18 @@ def test_auto_decode_rejects_different_resolved_modes_across_ranks() -> None:
         readiness.validate_worker_readiness(value, reports, expected_workers=2)
 
 
+def test_enforce_eager_rejects_capture_even_with_beam_graphs_enabled() -> None:
+    value = config()
+    GRConfig(beam_max_width=16).write_to_vllm_config(value)
+    report = readiness.worker_backend_readiness(worker(value))
+    report["graph"]["captured"] = [[1, 16, 1024]]
+    value.model_config.enforce_eager = False
+    readiness.validate_worker_readiness(value, [report], expected_workers=1)
+    value.model_config.enforce_eager = True
+    with pytest.raises(RuntimeError, match="eager configuration"):
+        readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+
 def test_worker_rejects_malformed_decode_mode_before_sorting_layers() -> None:
     instance = worker(config())
     instance.model_runner._gr_attention_layers[0].impl.decode_mode = []

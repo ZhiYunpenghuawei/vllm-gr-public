@@ -24,6 +24,7 @@ from tests.helpers.gr_config import (
 )
 from vllm_gr.config import (
     ConstraintMode,
+    GRAttentionBackend,
     GRConfig,
     gr_config_from_mapping,
     gr_config_to_mapping,
@@ -184,37 +185,58 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
     assert config.beam_worker_decision is True
 
 
+def test_ascend_implicit_custom_rejects_native_attention(tmp_path: Path) -> None:
+    from vllm_gr.engine import arg_utils
+
+    args = engine_args_from_file(
+        tmp_path, {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
+    )
+    args.attention_backend = "FLASH_ATTN"
+    args.enforce_eager = True
+    with (
+        mock.patch.object(arg_utils, "origin_create_engine_config") as create,
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("npu")),
+        pytest.raises(ValueError, match="CUSTOM.*FLASH_ATTN"),
+    ):
+        arg_utils.create_engine_config(args)
+    create.assert_not_called()
+    assert args.enforce_eager is True
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("native_eager", [True, False])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "settings,graphs",
+    "settings",
     [
-        ({}, True),
-        ({"beam_graph_enabled": False}, True),
-        ({"prefill_graph_enabled": False}, True),
-        ({"beam_graph_enabled": False, "prefill_graph_enabled": False}, False),
+        {},
+        {"beam_graph_enabled": False},
+        {"prefill_graph_enabled": False},
+        {"beam_graph_enabled": False, "prefill_graph_enabled": False},
     ],
 )
-def test_ascend_beam_graph_precedence(
-    tmp_path: Path, native_eager: bool, settings: dict[str, bool], graphs: bool
+def test_beam_graph_flags_preserve_native_eager(
+    tmp_path: Path, platform: str, native_eager: bool, settings: dict[str, bool]
 ) -> None:
     from vllm_gr.engine import arg_utils
 
     args = prepared_engine_args(model=str(tmp_path), gr=settings, enforce_eager=native_eager)
     with (
         mock.patch.object(
-            arg_utils, "origin_create_engine_config", return_value=config_host(device="npu")
+            arg_utils, "origin_create_engine_config", return_value=config_host(device=platform)
         ) as create,
-        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("npu")),
+        mock.patch.object(
+            arg_utils, "get_current_gr_platform", return_value=test_platform(platform)
+        ),
     ):
         config = parse_gr_config(arg_utils.create_engine_config(args))
 
     assert args.enforce_eager is native_eager
-    assert create.call_args.args[0].enforce_eager is (native_eager and not graphs)
+    assert create.call_args.args[0].enforce_eager is native_eager
     assert config.beam_graph_enabled is settings.get("beam_graph_enabled", True)
     assert config.deployment.prefill_graph_enabled is settings.get("prefill_graph_enabled", True)
 
 
-@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "external"])  # type: ignore[misc]
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
 def test_engine_config_preserves_explicit_decision_controls(
     tmp_path: Path,
@@ -231,20 +253,26 @@ def test_engine_config_preserves_explicit_decision_controls(
     vllm_config.device_config = SimpleNamespace(device=platform)
     engine_args = engine_args_from_file(tmp_path, gr_config_to_mapping(initial))
     engine_args.enforce_eager = True
+    service = test_platform(platform)
+    # An external platform can require Beam-only without selecting Ascend policies.
+    if platform == "external":
+        service.requires_beam_only = True
+        service.backend_id = "external"
     with (
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.origin_create_engine_config", return_value=vllm_config
         ) as create,
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.get_current_gr_platform",
-            return_value=test_platform(platform),
+            return_value=service,
         ),
     ):
         result = GRConfig.from_vllm_config(create_engine_config(engine_args))
-    assert create.call_args.args[0].enforce_eager is (platform != "npu")
-    assert result.deployment.beam_only is (platform == "npu")
+    assert create.call_args.args[0].enforce_eager is True
+    assert result.deployment.beam_only is (platform in ("npu", "external"))
+    assert (result.attention_backend is GRAttentionBackend.CUSTOM) is (platform == "npu")
     expected_worker = worker_decision
-    if platform != "cpu" and expected_worker is None:
+    if platform in ("cuda", "npu") and expected_worker is None:
         expected_worker = True
     assert result.beam_worker_decision is expected_worker
 

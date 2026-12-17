@@ -93,9 +93,12 @@ class GRLLM(LLM):
         # EngineArgs.  The vLLM general-plugin loader normally does this at
         # process start, but offline GRLLM construction can precede that;
         # calling it explicitly is idempotent and self-contained.
+        from vllm_gr.platforms import get_current_gr_platform
         from vllm_gr.plugin import initialize_runtime
 
         initialize_runtime()
+        platform = get_current_gr_platform(required=False)
+        self._worker_shutdown_timeout = platform.worker_shutdown_timeout
         self._shutdown_complete = False
         self._frontend_gc_registered = False
 
@@ -228,7 +231,7 @@ class GRLLM(LLM):
 
         try:
             if hasattr(self, "llm_engine") and self.llm_engine is not None:
-                shutdown_sync_engine(self.llm_engine)
+                shutdown_sync_engine(self.llm_engine, worker_timeout=self._worker_shutdown_timeout)
                 self.llm_engine = None
         finally:
             if getattr(self, "_frontend_gc_registered", False):

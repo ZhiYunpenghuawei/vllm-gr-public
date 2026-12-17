@@ -484,7 +484,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
     with (
         GRLLM(
             attention_config={"backend": "CUSTOM"},
-            gr={**config, "beam_graph_enabled": False, "prefill_graph_enabled": False},
+            gr=config,
             **engine_kwargs,
             enforce_eager=True,
         ) as llm,
@@ -615,10 +615,9 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                 assert event["runtime_mode"] == "PIECEWISE"
 
     config.update(beam_graph_enabled=True, decode_graph_batch_size=2)
-    # Keep the same native setting as the reference to exercise GR precedence.
     with (
         GRLLM(
-            attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=True
+            attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
         ) as llm,
     ):
         stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]

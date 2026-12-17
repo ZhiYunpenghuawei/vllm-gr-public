@@ -118,29 +118,11 @@ def create_engine_config(self, usage_context=None, headless=False):
         effective_gr_config = replace(
             effective_gr_config, deployment=replace(effective_gr_config.deployment, beam_only=True)
         )
-    ascend_beam = service.backend_id == "ascend" and effective_gr_config.beam_max_width is not None
-    # Resolve this before vLLM derives its model and compilation settings.
-    # Either GR stage can still need graphs when the other is disabled.
-    if (
-        ascend_beam
-        and getattr(native_args, "enforce_eager", False)
-        and (
-            effective_gr_config.beam_graph_enabled
-            or effective_gr_config.deployment.prefill_graph_enabled
-        )
-    ):
-        native_args.enforce_eager = False
-        logger.warning(
-            "Ascend Beam overrides enforce_eager=True because gr.beam_graph_enabled=%s "
-            "and gr.prefill_graph_enabled=%s. Set both GR flags to false for pure eager execution.",
-            effective_gr_config.beam_graph_enabled,
-            effective_gr_config.deployment.prefill_graph_enabled,
-        )
-    # The Ascend runner requires per-beam attention metadata.
+    beam_configured = effective_gr_config.beam_max_width is not None
     gr_custom = (
         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
         or requested_custom
-        or ascend_beam
+        or (beam_configured and service.requires_custom_beam_attention)
     )
     explicit_native = _explicit_native_backends(self)
     if explicit_native and gr_custom:
@@ -155,16 +137,13 @@ def create_engine_config(self, usage_context=None, headless=False):
         effective_gr_config = replace(
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
-    needs_worker = (
-        effective_gr_config.beam_max_width is not None
-        or effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
-    )
+    needs_worker = beam_configured or gr_custom
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
     config = origin_create_engine_config(native_args, usage_context, headless)
     worker_decision = _beam_worker_decision_default(
         service,
-        beam_width_configured=effective_gr_config.beam_max_width is not None,
+        beam_width_configured=beam_configured,
         worker_decision=effective_gr_config.beam_worker_decision,
     )
     if worker_decision != effective_gr_config.beam_worker_decision:

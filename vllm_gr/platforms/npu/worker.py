@@ -28,6 +28,8 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
+from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
+
 from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory
 from .model_runner import AscendModelRunner
@@ -46,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 class AscendWorker(WorkerBase):
     device: torch.device | None
+    get_gr_worker_readiness = worker_backend_readiness
 
     def __init__(
         self,

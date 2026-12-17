@@ -209,27 +209,26 @@ corresponding arguments are `async_scheduling=True` and
 `enable_chunked_prefill=False`. See the [catalog-constrained example](constraint_tables.md#validate-and-troubleshoot)
 or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 
-### Graph execution for native Ascend Beam
+### Beam graph execution
 
-Both GR switches default to `true`. `gr.prefill_graph_enabled` enables
-Prefill graphs and `gr.beam_graph_enabled` enables FULL Beam Decode graphs.
-If either is enabled, GR logs a warning for `enforce_eager=True` and passes
-`False` to vLLM before it builds the engine configuration. This keeps the
-other stage eligible for replay when you disable just one stage. Replay
-still requires a supported shape and a matching capture.
+Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
+reference on any backend. This takes precedence over both GR graph switches,
+even when they retain their default value of `true`.
 
-For a graph-free reference, use all three settings together.
+With `enforce-eager: false`, the switches independently allow GR Prefill
+and FULL Beam Decode graphs. Replay requires a supported shape and a
+matching capture. For example, to allow FULL Decode without GR Prefill graphs:
 
 ```yaml
-enforce-eager: true
+enforce-eager: false
 gr:
-  beam_graph_enabled: false
+  beam_graph_enabled: true
   prefill_graph_enabled: false
 ```
 
-With both GR switches off, the engine keeps the native setting. Leaving
-`enforce_eager=False` can still allow piecewise execution. These precedence
-rules apply only to native Ascend Beam.
+Disabling both GR switches can still allow native piecewise execution when
+`enforce-eager` is false. Features that require graphs, such as native Ascend
+User KV, reject eager execution at startup.
 
 ### Batch sizes and token budgets
 

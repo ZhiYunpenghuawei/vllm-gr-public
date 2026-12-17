@@ -10,24 +10,50 @@ from vllm_gr.entrypoints.common.lifecycle import shutdown_sync_engine
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "configured, expected", [(0, None), (1, 1), (10, 10), (30, 30)]
+    "configured,override,expected",
+    [
+        (0, None, None),
+        (0, "0", None),
+        (0, "23", None),
+        (1, "23", 1),
+        (10, None, 10),
+        (30, None, 30),
+    ],
 )
 def test_sync_core_shutdown_receives_configured_drain_budget(
-    configured: int, expected: int | None
+    monkeypatch: pytest.MonkeyPatch, configured: int, override: str | None, expected: int | None
 ) -> None:
+    from tests.helpers.cuda_platform import CudaGRPlatform
+
+    key = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
     core = SimpleNamespace(shutdown=Mock())
     engine = SimpleNamespace(
         engine_core=core, vllm_config=SimpleNamespace(shutdown_timeout=configured)
     )
 
-    shutdown_sync_engine(engine)
+    shutdown_sync_engine(engine, worker_timeout=CudaGRPlatform().worker_shutdown_timeout)
 
     core.shutdown.assert_called_once_with(timeout=expected)
 
 
-@pytest.mark.parametrize("drain,override,expected", [(0, None, 15), (0, "23", 23), (3, "23", 3)])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "drain,override,expected",
+    [
+        (0, None, 15),
+        (0, "", 15),
+        (0, "-1", None),
+        (0, "bad", None),
+        (0, "0", 0),
+        (0, "23", 23),
+        (3, "23", 3),
+    ],
+)
 def test_ascend_engine_cleanup_window(
-    monkeypatch: pytest.MonkeyPatch, drain: int, override: str | None, expected: int
+    monkeypatch: pytest.MonkeyPatch, drain: int, override: str | None, expected: int | None
 ) -> None:
     from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
@@ -40,14 +66,21 @@ def test_ascend_engine_cleanup_window(
     monkeypatch.setenv(key, override or "")
     if override is None:
         monkeypatch.delenv(key)
-    AscendGRPlatform().prepare_gr_engine()
+    platform = AscendGRPlatform()
+    if expected is None:
+        with pytest.raises(ValueError, match=key):
+            platform.prepare_gr_engine()
+        return
+    platform.prepare_gr_engine()
     # The async API server passes the configured request timeout explicitly.
     assert get_engine_process_shutdown_timeout(drain, drain) == expected
     core = SimpleNamespace(shutdown=Mock())
-    config = SimpleNamespace(
-        shutdown_timeout=drain, device_config=SimpleNamespace(device_type="npu")
+    # The sync entrypoint should not need device metadata to honor the window.
+    config = SimpleNamespace(shutdown_timeout=drain)
+    shutdown_sync_engine(
+        SimpleNamespace(engine_core=core, vllm_config=config),
+        worker_timeout=platform.worker_shutdown_timeout,
     )
-    shutdown_sync_engine(SimpleNamespace(engine_core=core, vllm_config=config))
     core.shutdown.assert_called_once_with(timeout=expected)
 
 

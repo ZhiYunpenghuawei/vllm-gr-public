@@ -88,7 +88,7 @@ def check_offline(
     ) as llm:
         prompts = [{"prompt_token_ids": row} for row in rows]
         (ready,) = llm.collective_rpc("get_gr_worker_readiness")
-        expected_runner = ".CudaGRModelRunnerV2" if cuda else ".AscendGRModelRunner"
+        expected_runner = ".CudaGRModelRunnerV2" if cuda else ".AscendModelRunner"
         assert ready["ready"] and ready["runner"].endswith(expected_runner), ready
         assert ready["versions"]["vllm"].partition("+")[0] == "0.34.0", ready
         if cuda:
@@ -103,7 +103,10 @@ def check_offline(
             assert sampled.finished and len(sampled.outputs[0].token_ids) == 3
             print("ORDINARY ADD: generated 3 tokens", flush=True)
         else:
-            assert ready["versions"]["vllm-ascend"].partition("+")[0] == "0.34.0rc1", ready
+            assert ready["worker_classes"][0] == "vllm_gr.platforms.npu.worker.AscendWorker", ready
+            assert {item["backend"] for item in ready["attention_implementations"]} == {
+                "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+            }, ready
 
         def submit(
             steps: int,

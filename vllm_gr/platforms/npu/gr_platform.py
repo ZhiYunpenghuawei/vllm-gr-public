@@ -80,6 +80,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     default_use_v2_model_runner = True
     default_worker_decision = True
     requires_beam_only = True
+    requires_custom_beam_attention = True
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
@@ -190,7 +191,12 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
         # A zero request drain timeout still needs a process cleanup window.
         # The vLLM 0.34 API server reads this override before joining EngineCore.
-        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "15")
+        key = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+        value = os.environ.get(key, "").strip() or "15"
+        if not value.isdecimal():
+            raise ValueError(f"{key} must be a non-negative integer")
+        os.environ[key] = value
+        self.worker_shutdown_timeout = int(value)
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
 
     def get_attention_execution(self):

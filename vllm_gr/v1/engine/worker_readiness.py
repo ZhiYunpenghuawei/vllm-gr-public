@@ -178,7 +178,7 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
         graph = report.get("graph")
         if not isinstance(graph, dict) or not {"captured", "fallback"} <= graph.keys():
             raise RuntimeError(f"GR worker {index} did not report graph execution status")
-        if not gr.beam_graph_enabled and graph["captured"]:
+        if graph["captured"] and (not gr.beam_graph_enabled or config.model_config.enforce_eager):
             raise RuntimeError(f"GR worker {index} captured graphs for an eager configuration")
         # These are actual initialized outcomes, not a second configuration plan.
         if first is not None and report != first:

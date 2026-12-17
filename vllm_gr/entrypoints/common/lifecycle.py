@@ -253,7 +253,7 @@ def schedule_frontend_gc_freeze() -> bool:
     return True
 
 
-def shutdown_sync_engine(engine: Any) -> None:
+def shutdown_sync_engine(engine: Any, *, worker_timeout: int | None = None) -> None:
     """Shut down a sync engine (vLLM LLMEngine)."""
     if engine is None:
         return
@@ -267,18 +267,9 @@ def shutdown_sync_engine(engine: Any) -> None:
     if engine_core is not None:
         core_shutdown = getattr(engine_core, "shutdown", None)
         if callable(core_shutdown):
-            # An explicit drain deadline also bounds the parent process wait.
-            # After aborting requests, Ascend can need more than the default
-            # five seconds to release graph storage and HCCL on process exit.
+            # A positive request drain deadline also bounds process cleanup.
             config = getattr(engine, "vllm_config", None)
-            timeout = getattr(config, "shutdown_timeout", 0) or None
-            if (
-                timeout is None
-                and getattr(getattr(config, "device_config", None), "device_type", None) == "npu"
-            ):
-                from vllm import envs
-
-                timeout = envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
+            timeout = getattr(config, "shutdown_timeout", None) or worker_timeout
             core_shutdown(timeout=timeout)
             return
 

@@ -79,9 +79,9 @@ for module_name in (
     "vllm_musa",
     "vllm_gr.platforms.musa.platform",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
-    "vllm_gr.platforms.ascend.config_compat",
-    "vllm_gr.v1.worker.npu.v2.kv_cache",
-    "vllm_gr.v1.worker.npu.v2.runner",
+    "vllm_gr.platforms.npu.runtime",
+    "vllm_gr.platforms.npu.kv_cache",
+    "vllm_gr.platforms.npu.model_runner",
 ):
     assert module_name not in sys.modules, module_name
 
@@ -94,7 +94,6 @@ import vllm.platforms
 vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
-assert "vllm_gr.platforms.ascend.platform" not in sys.modules
 assert "vllm_gr.platforms.npu.gr_platform" not in sys.modules
 assert "vllm_musa" not in sys.modules
 assert "vllm_gr.platforms.musa.platform" not in sys.modules
@@ -206,10 +205,10 @@ import sys
 # contract is that vllm-gr's own Ascend integration stays unloaded while the
 # CUDA integration initializes.
 blocked = (
-    "vllm_gr.platforms.ascend.config_compat",
+    "vllm_gr.platforms.npu.runtime",
     "vllm_gr.platforms.npu.spawn_patch",
-    "vllm_gr.v1.worker.npu.v2.kv_cache",
-    "vllm_gr.v1.worker.npu.v2.runner",
+    "vllm_gr.platforms.npu.kv_cache",
+    "vllm_gr.platforms.npu.model_runner",
 )
 
 def reject_ascend(event, args):
@@ -281,7 +280,7 @@ import os
 import sys
 from unittest.mock import Mock
 
-blocked_packages = ("vllm_gr.v1.worker.npu",)
+blocked_packages = ("vllm_gr.platforms.npu.worker", "vllm_gr.platforms.npu.model_runner")
 
 def forbidden(name):
     return name == "vllm_gr.v1.worker.model_runner_common" or any(
@@ -315,10 +314,10 @@ pytestmark = pytest.mark.cpu_test
 def test_runner_contracts_import_stays_hardware_free() -> None:
     code = """
 import sys
-from vllm_gr.v1.worker import cuda, model_runner_contracts, npu, runner
+from vllm_gr.v1.worker import cuda, model_runner_contracts, runner
 from vllm_gr.v1.worker.cuda import v2
 
-for package in (cuda, v2, npu):
+for package in (cuda, v2):
     assert not any(
         name.startswith(package.__name__ + ".")
         and (package is not cuda or name != v2.__name__)
@@ -384,7 +383,7 @@ for suffix in (
 
 unexpected = [
     name for name in sys.modules
-    if name.startswith(("vllm_gr.v1.worker.cuda.", "vllm_gr.v1.worker.npu."))
+    if name.startswith(("vllm_gr.v1.worker.cuda.", "vllm_gr.platforms.npu."))
     or name == "torch_npu" or name.startswith("torch_npu.")
 ]
 assert not unexpected, unexpected
