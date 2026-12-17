@@ -91,10 +91,10 @@ on that path. The loader builds two shared prefix maps, for the first and
 second SID positions, plus three stage token-ID tables, all from the union of
 the Tries.
 
-Stage vocabulary is optional. `build_npu_stage_vocab` returns `None` when it
+Stage vocabulary is optional. `_build_constraint_stage_vocab` returns `None` when it
 cannot shrink the vocabulary, and the backend falls back to full-vocabulary
 selection when the active logits width does not match the stage vocabulary.
-The [NPU backend](../../../vllm_gr/constraints/npu_backend.py) groups
+The [NPU backend](../../../vllm_gr/platforms/npu/candidates.py) groups
 contiguous rows with the same selector and invokes `rec_constrained_topk` on
 their table. The worker path uses `select_for_rows` with one host Trie ID per
 physical row, which avoids a device readback and keeps the call capture-safe.
@@ -106,8 +106,7 @@ legal candidates at the current prefix.
 The [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) is a host-table
 backend that follows the shared full-window scoring contract. It is not a
 reference for NPU log probabilities, because the fused NPU operator normalizes
-over the legal candidate set. Parity tests compare it with the torch fallback
-routed through a CPU-resident operator.
+over the legal candidate set.
 
 ## Reload and retention
 
@@ -121,8 +120,7 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | --- | --- |
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
-| [Backend parity tests](../../../tests/constraints/test_backend_parity.py) | CPU and torch fallback against the shared scoring contract. |
-| [NPU routing tests](../../../tests/constraints/test_multi_catalog_routing_npu.py) | Per-row selector expansion and grouped dispatch. |
+| [Ascend candidate tests](../../../tests/ascend/test_candidates.py) | Per-row Trie selection, grouped dispatch and legal-set scores. |
 
 ## Source map
 
@@ -131,6 +129,5 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Table validation](../../../vllm_gr/constraints/table.py) | Tensor shapes, offsets, pair keys and limits. |
 | [Artifact I/O](../../../vllm_gr/constraints/artifact.py) | Reads and writes single- and multi-Trie safetensors. |
 | [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) | CUDA lookup, slicing and selection. |
-| [NPU tables](../../../vllm_gr/constraints/npu_tables.py) | Six-table views, rebasing and stage vocabulary. |
-| [NPU backend](../../../vllm_gr/constraints/npu_backend.py) | Per-row routing and `rec_constrained_topk`. |
+| [Ascend candidates](../../../vllm_gr/platforms/npu/candidates.py) | Per-Trie views, rebasing, stage vocabulary and row routing. |
 | [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) | Host-table selection and the shared scoring contract. |

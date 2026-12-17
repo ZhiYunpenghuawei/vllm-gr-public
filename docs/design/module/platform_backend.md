@@ -79,9 +79,9 @@ only runner it supports.
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 
-CUDA and Ascend reuse the canonical constraint loader and select its existing
-`cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
-the `platform` operator. Algorithm selection follows platform selection.
+The canonical loader resolves `auto` through the active GR platform. CUDA
+selects `cuda`. Native Ascend selects `platform`, which delegates construction
+to `AscendGRPlatform.create_constraint_backend`.
 
 ## Configuration and ownership
 
@@ -285,8 +285,7 @@ caches its scheduler results after those tensors are ready.
 Neither shared initialization nor shared routing reads a hardware name or
 requires a FlashAttention version. Concrete Impls implement the cache-write and
 attention hooks directly. CUDA checks its own kernel availability and resolves
-FlashAttention versions before capture. Ascend stores its selected kernel module
-on the Impl.
+FlashAttention versions before capture. Ascend calls the native XAttention adapter directly.
 A vendor can extend `BeamAttentionBackend` and supply its own native Impl and
 Builder, including a shared `BeamAttentionImpl` subclass when Beam routing is
 useful. A vendor can extend shared metadata and choose

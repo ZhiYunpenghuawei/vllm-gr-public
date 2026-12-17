@@ -135,7 +135,7 @@ backend plan or adapter binding is required.
 - **Ascend** workers use NPU-specific attention and KV operations. Eligible
   prompt shapes can use [BSND Prefill graphs](feature/npu_prefill_bsnd.md).
   The [Ascend Decode design](feature/npu_decode_execution.md) describes the
-  fused and cascade paths and their fallback conditions.
+  XAttention operator, suffix KV reordering and graph replay conditions.
 
 See the [platform backend contract](module/platform_backend.md) for platform
 selection and binding and [feature compatibility](../user_guide/feature_compatibility.md)

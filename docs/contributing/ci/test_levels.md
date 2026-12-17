@@ -48,7 +48,7 @@ only accelerator cases declares that platform marker at module level (for
 example `pytestmark = pytest.mark.npu_test`); mixed host-and-device modules
 keep `cpu_test` at module level and mark each device case individually.
 Modules that run on both accelerator platforms keep no platform suffix. A
-directory that already carries the platform word, such as `tests/ops/npu/`,
+directory that already carries the platform word, such as `tests/ascend/`,
 is exempt from the filename suffix.
 
 ### Host test example

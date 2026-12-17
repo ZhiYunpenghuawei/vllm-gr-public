@@ -72,7 +72,7 @@ download tools can prepare datasets without these library restrictions.
   vLLM 0.34.0 imports TileLang when the helper is imported. Keep that import
   in the code path that needs TileLang.
 - Use `vllm.triton_utils` in shared modules. Direct Triton imports are
-  confined to `ops/cuda/`, `ops/npu/` and the individual kernels listed in
+  confined to `ops/cuda/` and the individual kernels listed in
   [the hook](../../tools/pre_commit/check_runtime_imports.py). These kernels
   rely on the device's Triton distribution, including Triton-Ascend.
 - Keep Hub access behind vLLM's repository helpers or outside the runtime

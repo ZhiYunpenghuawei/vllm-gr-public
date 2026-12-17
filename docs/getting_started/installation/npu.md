@@ -2,8 +2,8 @@
 
 The native Ascend backend runs Beam search on one NPU with vLLM ModelRunner
 V2. The platform, Worker, attention backend and graph runner ship in the
-`vllm-gr` wheel. Use a clean environment without `vllm-ascend` or the old
-standalone `vllm-gr-ascend` plugin.
+`vllm-gr` wheel. Use a clean environment with only the platform plugin
+provided by this wheel.
 
 ## Native runtime
 

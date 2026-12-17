@@ -274,49 +274,7 @@ Ascend subprocesses must use a compatible start method when the parent has
 initialized the device. The Ascend integration installs spawn protection before
 native Worker initialization.
 
-### GR-PATCH-019 — Ascend additional_config Sanitizer
-
-Scope: `backend`; backend ID: `ascend`
-
-Owner: `vllm_gr/platforms/ascend/config_compat.py`
-
-Installer: `vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter`
-
-Risk: `high`; process roles: `main`, `engine_core`, `worker`
-
-This hook applies only to the legacy vendor integration. Native Ascend
-preserves the GR configuration directly.
-
-The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
-retains GR settings while filtering keys passed to the native configuration
-reader. Fresh EngineCore processes install the common plan before native
-construction. Worker startup also refreshes the filter's native bindings.
-
-### GR-PATCH-021 — Contiguous Beam Prefix KV
-
-Scope: `backend`; backend ID: `ascend`
-
-Owner: `vllm_gr/v1/worker/npu/v2/kv_cache.py`
-
-Installer: `vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy`
-
-Native Ascend allocates its own KV cache and skips this hook.
-In the legacy integration, `AscendGRModelRunner.initialize_kv_cache` installs the policy before the
-vendor V2 runner allocates its Beam KV cache. The policy wraps
-`vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache`.
-
-Risk: `high`; process roles: `npu_worker`
-
-The [V2 cache policy](../../vllm_gr/v1/worker/npu/v2/kv_cache.py) selects the
-vendor's separate paged K/V allocation for GR Beam layers and preserves the
-native allocation decision for other layers. Graph capture reserves private
-padding pages and checks the padded KV length against the capture capacity.
-
-The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
-class. Other implementations and subclasses retain native allocation policy.
-This guard follows the Ascend backend selected through the native platform seam.
-
-### GR-PATCH-023 — Ascend Allocator Cleanup Compatibility
+### GR-PATCH-024 — Ascend Allocator Cleanup Compatibility
 
 Scope: `backend`; backend ID: `ascend`
 
@@ -340,11 +298,13 @@ installer and no entry in the checked list above.
 | --- | --- | --- |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
-| `GR-PATCH-017` | `NPUWorker.profile_memory in vllm_ascend.worker.worker or vllm_ascend.worker.worker_v1` | Removal condition met by the 0.30 upgrade; vllm-ascend 0.30.0rc2 replaced profile_memory with log_memory_stats, which reads the two allocator counters directly, and the installer found no native method to wrap on that runtime |
+| `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |
+| `GR-PATCH-019` | Ascend configuration sanitizer | Native Ascend reads GR settings directly from `additional_config`. |
+| `GR-PATCH-021` | Contiguous paged KV allocation | The native Ascend runner owns the paged KV layout. |
 | `GR-PATCH-020` | `vllm.config.ModelConfig.maybe_untie_word_embeddings` | Model-specific tied-embedding compatibility was retired with its deployment recipe |
-| `GR-PATCH-002` | `NPUWorker.init_device` | Replaced by direct initialization in the `AscendGRWorker` subclass |
+| `GR-PATCH-002` | `NPUWorker.init_device` | `AscendWorker` initializes `AscendModelRunner` directly |
 | `GR-PATCH-011` | NumPy array staging | vLLM 0.34 stages arrays and token buffers natively |
 | `GR-PATCH-012` | Ascend stage projection weight hooks | Ascend V2 owns graph teardown and projection refresh around native weight updates |
-| `GR-PATCH-018` | `penalties_triton_warmup` | Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving |
+| `GR-PATCH-018` | `penalties_triton_warmup` | Native Ascend serves Beam requests and owns its postprocessing warmup |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
-| `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |
+| `GR-PATCH-023` | Ascend request ordering | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |

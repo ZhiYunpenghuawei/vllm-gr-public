@@ -68,8 +68,8 @@ or invalid. CUDA locks verify the physical device UUID. Ascend locks use
 sleep processes as advisory markers.
 
 Buildkite runs L1 CPU and L2 CUDA and Ascend tests in the Ready pipelines,
-and L3 CUDA and Ascend tests in the Merge pipelines. Former L1 Ascend tests
-run as L2 in Buildkite Ready. The GitHub Actions device job prepares and
+and L3 CUDA and Ascend tests in the Merge pipelines. The GitHub Actions
+device job prepares and
 checks the accelerator and runs the isolated resource probe for automatic
 runs. CUDA Recall and performance A/B gates remain in GitHub Actions;
 the NPU Video-100 workload runs in Buildkite nightly. See

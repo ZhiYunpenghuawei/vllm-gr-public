@@ -133,8 +133,7 @@ capture size, no LoRA adapters and no speculative decoding.
 
 ## Configuration
 
-Use the default `gr.npu_decode_execution` or select `xllm` explicitly.
-Native Ascend requires the xLLM operators and rejects `cascade`.
+Native Ascend uses the xLLM XAttention operator for Beam Decode.
 Setting `gr.npu_xllm_beam_decision: false` changes selection and KV reorder
 while retaining XAttention. See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
 
@@ -160,11 +159,6 @@ compare Decode and suffix reorder against independent CPU results.
 The [OneRec tests](../../../tests/ascend/test_onerec_gr_beam.py) check
 Prefill, Decode, graph replay and table reload. Test the installed wheel
 separately with `bash tools/ci/run_native_npu_tests.sh merge`.
-
-## Optional XAttention output binding
-
-The legacy output extension is outside the native execution path. The
-native wheel uses the xLLM binding from the prepared runtime.
 
 ## Source map
 

@@ -227,8 +227,7 @@ Each saved run records the native platform identity, runner class, NPU device
 and native V2 check for every worker in `runtime.worker_identities`. The gate
 requires `runtime.platform` to be the native Ascend platform, every runner
 class to be the native Ascend ModelRunner V2, and the identities to match
-`runtime.runner_classes` and `runtime.runner`. Legacy vendor-runner identities
-such as `AscendGRModelRunner` are rejected before scoring. The gate verifies
+`runtime.runner_classes` and `runtime.runner`. The gate verifies
 both the expected and observed replay counts against the workload. Each run's
 hardware label must match its device model and CANN version. A newer CANN
 version can reuse the baseline for the same device model.
@@ -243,11 +242,9 @@ mean, p50 and p90 must each stay within +3% of the reference. Equality
 passes. CV is diagnostic only. An invalid or incompatible profile fails the
 comparison. The CUDA reference supplies workload identity only.
 
-The checked-in baseline is calibration-only: schema version 2 with an empty
-`hardware_baselines` object. The previous profile used the removed vendor
-`AscendGRModelRunner` and is not a valid native backend reference. When
-`hardware_baselines` has no profile for the measured device, the test runs
-in calibration mode: it collects four runs and publishes the candidate
+The schema version 2 baseline starts with an empty `hardware_baselines`
+object. When a device has no profile, the test collects four calibration
+runs and publishes the candidate
 without reading or scoring a profile. The result records
 `"mode": "calibration"`. This lets an unprofiled device such as Ascend910B3
 produce measurements on the shared a2b3 queue without failing before review.
@@ -481,18 +478,9 @@ mode. These engines skip the native sampler profile during Worker startup
 and retain GR Beam warmup and automatic KV graph-memory profiling.
 
 The [dynamic Beam graph test](../../../tests/e2e/test_dynamic_beam_npu.py)
-issues ordinary `generate()` requests before and after Beam requests in
-the same GR engine. The [engine sequence test](../../../tests/e2e/test_engine_sequence_npu.py)
-uses ordinary generation in both GR and native engines. These tests keep
-native sampler profiling and protect ordinary generation and graph isolation.
-
-The sampler profile runs before the engine can accept requests. Deployments
-that serve only Beam can set `gr.beam_only: true`. Deployments that accept
-ordinary generation retain the default setting and its sampler peak-memory
-measurement. Before making Beam-only the default, confirm that supported
-OneRec callers no longer use ordinary generation, then review whether the
-mixed-path tests are still needed. Removing tests alone leaves existing
-callers able to submit ordinary requests.
+checks eager and graph execution at different widths. Native Ascend accepts
+Beam requests only. The scheduler rejects ordinary generation before it
+reaches the Worker.
 
 #### Accuracy and performance
 

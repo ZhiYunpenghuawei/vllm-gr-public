@@ -130,10 +130,9 @@ host preparation overlaps the previous GPU stage.
 The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
 covers offline and online execution on CUDA ModelRunner V2, including retirement
 at result delivery. On Ascend, the
-[V2 worker tests](../../../tests/v1/worker/test_ascend_v2_execution_capacity.py)
-check session row order and graph requirements. The
-[retirement tests](../../../tests/v1/worker/test_ascend_v2_retirement_npu.py)
-exercise native slot release and retry after failed cleanup. The
+[stage tests](../../../tests/ascend/test_gr_stage.py) check session ownership
+and constraint leases. The [output tests](../../../tests/ascend/test_async_output.py)
+check that retirement drains pending output exactly once. The
 [dynamic-width test](../../../tests/e2e/test_dynamic_beam_npu.py) covers eager
 and graph execution.
 
@@ -144,7 +143,7 @@ and graph execution.
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
 | [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
-| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Executes and samples a pending stage. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
 admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows
