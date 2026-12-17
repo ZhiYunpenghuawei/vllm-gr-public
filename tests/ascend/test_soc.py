@@ -9,7 +9,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from vllm_gr.platforms.npu import soc
+from vllm_gr.platforms.npu.backend.runtime import soc
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

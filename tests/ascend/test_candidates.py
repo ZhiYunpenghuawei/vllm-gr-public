@@ -24,14 +24,21 @@ from vllm_gr.constraints.backend import (
     SelectionRequest,
 )
 from vllm_gr.constraints.json_compiler import compile_relations_json
-from vllm_gr.platforms.npu.candidates import (
-    AscendConstraintBackend,
-    StageProjection,
-    build_sid_stage_vocab,
-    npu_trie_arrays,
+from vllm_gr.platforms.npu.backend.beam import constraints
+from vllm_gr.platforms.npu.backend.beam.candidates import (
     select_sid_stage_candidates,
     select_unconstrained_candidates,
 )
+from vllm_gr.platforms.npu.backend.beam.constraints import (
+    AscendConstraintBackend,
+    npu_trie_arrays,
+)
+from vllm_gr.platforms.npu.backend.beam.projection import (
+    StageProjection,
+    build_sid_stage_vocab,
+)
+from vllm_gr.platforms.npu.gr import output as gr_output
+from vllm_gr.platforms.npu.gr import runner as gr_runner
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -223,12 +230,11 @@ def test_constraint_profile_widens_full_decode_batch(
     compact: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu import candidates
-    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+    from vllm_gr.platforms.npu.backend.beam.warmup import _profile_constraint_selection
 
     calls = []
     windows: list[int] = []
-    score = candidates.score_selected_tokens
+    score = constraints.score_selected_tokens
 
     def observe_scores(window: torch.Tensor, *args: Any) -> torch.Tensor:
         windows.append(window.shape[1])
@@ -252,7 +258,7 @@ def test_constraint_profile_widens_full_decode_batch(
         )
         backend.refresh_stage_projection(cast(Any, model))
     calls.clear()
-    monkeypatch.setattr(candidates, "score_selected_tokens", observe_scores)
+    monkeypatch.setattr(constraints, "score_selected_tokens", observe_scores)
     runner = SimpleNamespace(
         device=device,
         profile_full_logits=lambda rows: torch.zeros(rows, 12288, dtype=torch.bfloat16),
@@ -297,7 +303,7 @@ def test_constraint_profile_probes_admitted_multi_root_routes(
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+    from vllm_gr.platforms.npu.backend.beam.warmup import _profile_constraint_selection
 
     calls: list[torch.Size] = []
 
@@ -380,7 +386,7 @@ def test_reload_checks_reachable_routed_peak_before_publication(
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
     from vllm_gr.v1.worker import hot_update
 
     gr = GRConfig(
@@ -472,7 +478,7 @@ def test_activation_packs_expanded_terminal_width(monkeypatch: pytest.MonkeyPatc
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
     from vllm_gr.constraints.backend import ConstraintOutput
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
 
     gr = GRConfig(
         deployment=DeploymentOptions(
@@ -524,7 +530,7 @@ def test_reload_profiles_xllm_final_without_touching_leased_state(
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
     from vllm_gr.constraints.backend import ConstraintOutput
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
 
     width = 256
     gr = GRConfig(beam_max_width=width, deployment=DeploymentOptions(result_width=result_width))
@@ -583,7 +589,7 @@ def test_reload_sort_failure_preserves_leased_table_and_beam_state(
 
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
     from vllm_gr.v1.worker import hot_update
 
     scratch = (torch.zeros(2, 16), torch.empty(2, 16), torch.empty(2, 16, dtype=torch.int64))
@@ -703,8 +709,8 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
         ConstraintTableSpec,
         DeploymentOptions,
     )
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.beam.state import PackedSuffixKV
 
     mib = 1 << 20
     model = SimpleNamespace(
@@ -738,7 +744,7 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
                 scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
             ),
         )
-        return AscendBeamExecution(runner, gr, {})
+        return AscendBeamExecution(runner, gr, {}, output_handler=gr_output)
 
     # The first Decode reorder can only grow 32 -> 128 at batch 4.
     dynamic = execution((32, 128, 128), (32, 32, 32), 32, 3)
@@ -791,7 +797,7 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
             scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
         ),
     )
-    loaded = AscendBeamExecution(runner, partial, {})
+    loaded = AscendBeamExecution(runner, partial, {}, output_handler=gr_output)
     loaded.constraint_backend = SimpleNamespace(
         tables={"v": SimpleNamespace(info=SimpleNamespace(max_top_k=128))}
     )
@@ -821,7 +827,7 @@ def test_reload_uses_survivor_rows_for_compact_decode(
         ConstraintTableSpec,
         DeploymentOptions,
     )
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
     from vllm_gr.v1.worker import hot_update
 
     table = _table([[(i % 128, i, i % 128) for i in range(8192)]], vocab_size=12288)
@@ -898,8 +904,7 @@ def test_reload_validation_reserves_non_resident_suffix_budget(
     import weakref
 
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu import candidates
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
 
     device = torch.device("cpu")
     table = ConstraintTableArtifactCompiler(
@@ -941,7 +946,7 @@ def test_reload_validation_reserves_non_resident_suffix_budget(
         return tensor
 
     monkeypatch.setattr(torch, "empty", record)
-    score = candidates.score_selected_tokens
+    score = constraints.score_selected_tokens
     seen = []
 
     def check(window: torch.Tensor, *args: Any) -> torch.Tensor:
@@ -950,7 +955,7 @@ def test_reload_validation_reserves_non_resident_suffix_budget(
         seen.append((window.shape, refs[-1][0]))
         return score(window, *args)
 
-    monkeypatch.setattr(candidates, "score_selected_tokens", check)
+    monkeypatch.setattr(constraints, "score_selected_tokens", check)
     reorder = warmup._profile_reorder_indices
 
     def check_reorder(*args: Any) -> torch.Tensor:
@@ -968,7 +973,7 @@ def test_reload_validation_reserves_non_resident_suffix_budget(
     def fail(*args: Any) -> torch.Tensor:
         raise RuntimeError("probe failed")
 
-    monkeypatch.setattr(candidates, "score_selected_tokens", fail)
+    monkeypatch.setattr(constraints, "score_selected_tokens", fail)
     with pytest.raises(RuntimeError, match="probe failed"):
         warmup.validate_constraint_activation(runner, [backend])
     assert refs[-1][1]() is None
@@ -984,9 +989,9 @@ def test_reload_checks_decode_peak_before_switch(
     pytest.importorskip("vllm")
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.graph.manager import AscendGraphManager
     from vllm_gr.v1.worker import hot_update
 
     gr = GRConfig(
@@ -1017,7 +1022,9 @@ def test_reload_checks_decode_peak_before_switch(
         profile_constraint_decode=Mock(),
         profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
     )
-    execution = runner.beam_execution = AscendBeamExecution(runner, gr, {})
+    execution = runner.beam_execution = AscendBeamExecution(
+        runner, gr, {}, output_handler=gr_output
+    )
     offsets = 4 * 8
     assert execution.suffix_memory_bytes() == 128 * mib + offsets
     # B=4 needs 64 MiB scratch at W=128 and an eager bank plus scratch at W=127.
@@ -1094,9 +1101,9 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
 
     pytest.importorskip("vllm")
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.beam.state import PackedSuffixKV
     from vllm_gr.v1.worker import hot_update
 
     model = SimpleNamespace(
@@ -1131,7 +1138,7 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
         validate_activation=warmup.validate_constraint_activation,
     )
     execution = runner.beam_execution = AscendBeamExecution(
-        runner, GRConfig(beam_max_width=128), {}, tables
+        runner, GRConfig(beam_max_width=128), {}, tables, output_handler=gr_output
     )
     execution._active_version, execution._active_backend = tables.acquire()
     execution.suffix = PackedSuffixKV(
@@ -1207,9 +1214,9 @@ def test_reload_full_head_failure_keeps_compact_version(
 
     pytest.importorskip("vllm")
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
+    from vllm_gr.platforms.npu.backend.beam.runner import prepare_constraint_backend
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
     from vllm_gr.v1.worker import hot_update
 
     device = torch.device("cpu")
@@ -1291,7 +1298,7 @@ def test_reload_full_head_failure_keeps_compact_version(
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_reload_uses_request_rows_for_wide_compact_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
     from vllm_gr.v1.worker import hot_update
 
     table = _table([[(i, i % 128, i % 128) for i in range(8192)]], vocab_size=12288)
@@ -1352,7 +1359,7 @@ def test_reload_uses_request_rows_for_wide_compact_prefill(monkeypatch: pytest.M
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_fp16_projection_padding_failure_blocks_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
     from vllm_gr.v1.worker import hot_update
 
     # The middle stage uses tiled selection, but padding still needs both
@@ -1435,7 +1442,7 @@ def test_wider_trie_reload_keeps_active_projection_on_allocation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
+    from vllm_gr.platforms.npu.backend.beam.runner import prepare_constraint_backend
     from vllm_gr.v1.worker import hot_update
 
     device = torch.device("cpu")
@@ -1496,8 +1503,7 @@ def test_reload_checks_scoring_capacity_before_publication(
         ConstraintTableSpec,
         DeploymentOptions,
     )
-    from vllm_gr.platforms.npu import candidates
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
     from vllm_gr.v1.worker import hot_update
 
     device = torch.device("cpu")
@@ -1557,7 +1563,7 @@ def test_reload_checks_scoring_capacity_before_publication(
     )
     load = Mock()
     monkeypatch.setattr(hot_update, "_load_trie", load)
-    runner._initialize_gr()
+    gr_runner.initialize(runner)
     tables = runner.constraint_backend
     tables.retention_seconds = 600
     dense = backend(True)
@@ -1577,7 +1583,7 @@ def test_reload_checks_scoring_capacity_before_publication(
     path = "tiled" if target == "B" else "dense"
     load.return_value = dense if dense_owner == "incoming" else backend(target == "A")
     runner.synchronize.reset_mock()
-    score = candidates.score_selected_tokens
+    score = constraints.score_selected_tokens
     shapes: list[tuple[int, int]] = []
     fail_dense = True
 
@@ -1591,7 +1597,7 @@ def test_reload_checks_scoring_capacity_before_publication(
                 raise torch.OutOfMemoryError("dense scoring allocation failed")
         return score(window, *args)
 
-    monkeypatch.setattr(candidates, "score_selected_tokens", check_capacity)
+    monkeypatch.setattr(constraints, "score_selected_tokens", check_capacity)
     try:
         assert initial.stage_projection is not None and initial.stage_projection.vocab_size == 8320
         assert initial.stage_vocab is not None
@@ -1879,11 +1885,13 @@ def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
 
 
 def _check_xllm_rank_ids(device: torch.device, compact: bool, dtype: torch.dtype) -> None:
-    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState, advance_beams
 
     workspace = None
     if device.type == "npu":
-        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+        from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+            BeamAdvanceWorkspace,
+        )
 
         workspace = BeamAdvanceWorkspace(1, 2, 2, 3, device)
     backend = AscendConstraintBackend(
@@ -2073,7 +2081,7 @@ def _near_tie_logits(temperature: float) -> torch.Tensor:
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("temperature", [0.0125, 0.03, 1.1])  # type: ignore[misc]
 def test_temperature_preserves_parent_ranking(compact: bool, temperature: float) -> None:
-    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState, advance_beams
 
     backend = AscendConstraintBackend(
         _table(), device=torch.device("cpu"), max_top_k=2, max_rows=2, op=_fused_candidate_set_op
@@ -2120,8 +2128,8 @@ def test_temperature_xllm_winner_matches_fp64(
     dtype: torch.dtype, compact: bool, temperature: float
 ) -> None:
     require_npu()
-    from vllm_gr.platforms.npu.beam_state import BeamState
-    from vllm_gr.platforms.npu.ops.xllm_beam import select_xllm_beams
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState
+    from vllm_gr.platforms.npu.backend.ops.xllm.beam import select_xllm_beams
 
     device = torch.device("npu:0")
     width = 128
@@ -2168,7 +2176,7 @@ def test_temperature_xllm_winner_matches_fp64(
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_compact_prefix_translation_with_invalid_global_ids() -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_scoring import local_prefixes
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_scoring import local_prefixes
 
     prefixes = torch.tensor(
         [[0, 3, 99], [1, 0, 99], [-1, 4, 99], [2**31 - 1, -(2**31), 99]],
@@ -2192,7 +2200,9 @@ def test_compact_prefix_translation_with_invalid_global_ids() -> None:
 @pytest.mark.parametrize("temperature", [0.03, 1.1])  # type: ignore[misc]
 def test_wide_window_includes_every_tile_and_excludes_padding(k: int, temperature: float) -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_scoring import (
+        score_wide_candidates,
+    )
 
     width = 16387
     values = torch.full((8, width + 13), torch.nan)
@@ -2227,7 +2237,9 @@ def test_wide_window_includes_every_tile_and_excludes_padding(k: int, temperatur
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_wide_scores_follow_routed_group_sizes() -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_scoring import (
+        score_wide_candidates,
+    )
 
     device = torch.device("npu:0")
     rows, width, k = 512, 16384, 128
@@ -2247,7 +2259,9 @@ def test_wide_scores_follow_routed_group_sizes() -> None:
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_wide_scores_cross_signed_int32_row_offset() -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_scoring import (
+        score_wide_candidates,
+    )
 
     device = torch.device("npu:0")
     rows, width = 8192, 327680
@@ -2280,7 +2294,9 @@ def test_wide_scores_cross_signed_int32_row_offset() -> None:
 def test_compact_scores_match_shared_window_on_npu(k: int) -> None:
     require_npu()
     from vllm_gr.constraints.scoring import score_selected_tokens
-    from vllm_gr.platforms.npu.ops.catalog_scoring import score_compact_candidates
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_scoring import (
+        score_compact_candidates,
+    )
 
     device = torch.device("npu:0")
     # Non-power-of-two width and poisoned alignment padding. Only the first
@@ -2439,7 +2455,7 @@ def test_unconstrained_accepts_broadcast_temperatures() -> None:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu.ops import xllm
+    from vllm_gr.platforms.npu.backend.ops.xllm import loader as xllm
 
     table = _table()
     for binding in (None, SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
@@ -2451,7 +2467,7 @@ def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu.ops import xllm
+    from vllm_gr.platforms.npu.backend.ops.xllm import loader as xllm
 
     op = Mock(side_effect=_fused_candidate_set_op)
     monkeypatch.setattr(xllm, "custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op))
