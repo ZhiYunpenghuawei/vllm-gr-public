@@ -40,14 +40,7 @@ CUDA_PATHS = (
     b"vllm_gr/ops/cuda/",
     b"vllm_gr/platforms/cuda/",
 )
-NPU_PATHS = (
-    b"vllm_gr/v1/worker/npu/",
-    b"vllm_gr/v1/attention/backends/ascend/",
-    b"vllm_gr/ops/npu/",
-    b"vllm_gr/platforms/ascend/",
-    b"vllm_gr/platforms/npu/",
-    b"tools/npu/",
-)
+NPU_PATHS = (b"vllm_gr/platforms/npu/", b"tools/npu/")
 SHARED_PATHS = (
     b"vllm_gr/config/",
     b"vllm_gr/engine/",
@@ -138,11 +131,7 @@ def _ready_e2e_platforms(paths: list[bytes]) -> set[str]:
             b"vllm_gr/platforms/cuda_family.py",
         }:
             platforms.add("cuda")
-        elif path.startswith(NPU_PATHS) or path in {
-            b"vllm_gr/v1/attention/backends/ascend_v2.py",
-            b"vllm_gr/constraints/npu_backend.py",
-            b"vllm_gr/constraints/npu_tables.py",
-        }:
+        elif path.startswith(NPU_PATHS):
             platforms.add("npu")
         elif path.startswith(SHARED_PATHS) or path in {
             b"vllm_gr/entrypoints/llm.py",
@@ -169,7 +158,7 @@ SHADOW_PATHS = {
         b"tests/kernels/test_rec_constrained_topk_gpu.py",
     },
     "npu": {
-        b"vllm_gr/ops/npu/_xattention_out.py",
+        b"vllm_gr/platforms/npu/ops/xattention.py",
         b"tests/ascend/test_npu_xattention.py",
         b"tests/ascend/test_npu_attention.py",
         b"tests/ascend/test_qkv_fusion.py",
