@@ -74,6 +74,11 @@ def _split_qkv_norm_rope(
                 cache, row.reshape(1, HEAD_DIM), offsets=(i, 0), sizes=(1, HEAD_DIM), strides=(1, 1)
             )
         cache = cache.reshape(ROW_TILE, 1, HEAD_DIM)
+        # Native FP16 mRoPE multiplies and adds in FP32 after the RMSNorm
+        # result has been rounded to FP16. Promote the shared coefficients
+        # so neither product rounds before the rotation is complete.
+        if scalar_dtype == tl.float16:
+            cache = cache.to(tl.float32)
         cos = extract_slice(cache, offsets=(0, 0, 0), sizes=(ROW_TILE, 1, HALF), strides=(1, 1, 1))
         sin = extract_slice(
             cache, offsets=(0, 0, HALF), sizes=(ROW_TILE, 1, HALF), strides=(1, 1, 1)
@@ -97,14 +102,14 @@ def _split_qkv_norm_rope(
         q_rotated = tl.zeros((ROW_TILE, Q_HEADS, HEAD_DIM), dtype=scalar_dtype)
         q_rotated = insert_slice(
             q_rotated,
-            q_left * cos - q_right * sin,
+            (q_left * cos - q_right * sin).to(scalar_dtype),
             offsets=(0, 0, 0),
             sizes=(ROW_TILE, Q_HEADS, HALF),
             strides=(1, 1, 1),
         )
         q_rotated = insert_slice(
             q_rotated,
-            q_right * cos + q_left * sin,
+            (q_right * cos + q_left * sin).to(scalar_dtype),
             offsets=(0, 0, HALF),
             sizes=(ROW_TILE, Q_HEADS, HALF),
             strides=(1, 1, 1),
@@ -131,14 +136,14 @@ def _split_qkv_norm_rope(
         k_rotated = tl.zeros((ROW_TILE, KV_HEADS, HEAD_DIM), dtype=scalar_dtype)
         k_rotated = insert_slice(
             k_rotated,
-            k_left * cos - k_right * sin,
+            (k_left * cos - k_right * sin).to(scalar_dtype),
             offsets=(0, 0, 0),
             sizes=(ROW_TILE, KV_HEADS, HALF),
             strides=(1, 1, 1),
         )
         k_rotated = insert_slice(
             k_rotated,
-            k_right * cos + k_left * sin,
+            (k_right * cos + k_left * sin).to(scalar_dtype),
             offsets=(0, 0, HALF),
             sizes=(ROW_TILE, KV_HEADS, HALF),
             strides=(1, 1, 1),

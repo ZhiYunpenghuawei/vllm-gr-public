@@ -123,7 +123,7 @@ def test_complete_prefill_is_required() -> None:
 
 @pytest.fixture  # type: ignore[misc]
 def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
-    """Stub upstream type shells and implement the two public NPU ops in Torch."""
+    """Stub upstream type shells and implement the public NPU ops in Torch."""
 
     def module(name: str, **attrs: Any) -> ModuleType:
         result = ModuleType(name)
@@ -206,7 +206,34 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
         calls.append((query_len, seq_len))
         return torch.matmul(scores.softmax(-1), v.float()).to(q.dtype), None
 
-    module("torch_npu", npu_scatter_pa_kv_cache=scatter, npu_fused_infer_attention_score=fia)
+    def fia_v2(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: Any
+    ) -> tuple[torch.Tensor, None]:
+        assert kwargs["input_layout"] == "TND"
+        assert kwargs["sparse_mode"] == 3 and kwargs["atten_mask"].shape == (2048, 2048)
+        assert kwargs["softmax_scale"] == 128**-0.5
+        rows = []
+        start = 0
+        for end, length, pages in zip(
+            kwargs["actual_seq_qlen"],
+            kwargs["actual_seq_kvlen"],
+            kwargs["block_table"],
+            strict=True,
+        ):
+            shape = (-1, kwargs["num_key_value_heads"], query.shape[-1])
+            k = key[pages.long()].reshape(shape)[:length]
+            v = value[pages.long()].reshape(shape)[:length]
+            rows.append(oracle(query[start:end], k, v))
+            start = end
+        calls.append((kwargs["actual_seq_qlen"], kwargs["actual_seq_kvlen"]))
+        return torch.cat(rows).to(query.dtype), None
+
+    module(
+        "torch_npu",
+        npu_scatter_pa_kv_cache=scatter,
+        npu_fused_infer_attention_score=fia,
+        npu_fused_infer_attention_score_v2=fia_v2,
+    )
     package = importlib.import_module("vllm_gr.platforms.npu")
     for name in ("attention", "kv_cache", "model_runner"):
         monkeypatch.delitem(sys.modules, f"vllm_gr.platforms.npu.{name}", raising=False)
@@ -288,7 +315,10 @@ def test_paged_fia_prefix_suffix_and_mixed_batch(
     torch.testing.assert_close(cache[0, 2], prefix_k)
     torch.testing.assert_close(cache[1, 2], prefix_v)
     torch.testing.assert_close(cache[0, 0, :3], k[:3])
-    assert native.calls == [(3, 131), (2, 2)]
+    if dtype == torch.float16:
+        assert native.calls == [([3, 5], [131, 2])]
+    else:
+        assert native.calls == [(3, 131), (2, 2)]
     # Decode from that same cached request, with one query at absolute position 131.
     dq, dk, dv = q[:1], k[:1], v[:1]
     metadata = native.attn.AscendAttentionMetadata(

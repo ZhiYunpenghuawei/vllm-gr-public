@@ -108,7 +108,10 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     tolerance = {"atol": 0.05 * tolerance_scale, "rtol": 0.005 * tolerance_scale}
     for actual, native, reference in zip(fused[:2], (q_ref, k_ref), cpu[:2]):
         assert actual.dtype == dtype and actual.shape == native.shape
-        torch.testing.assert_close(actual.float(), native.float(), **tolerance)
+        if dtype == torch.float16:
+            torch.testing.assert_close(actual, native, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual.float(), native.float(), **tolerance)
         torch.testing.assert_close(actual.float().cpu(), reference.float(), **tolerance)
     torch.testing.assert_close(fused[2], v, atol=0, rtol=0)
 
