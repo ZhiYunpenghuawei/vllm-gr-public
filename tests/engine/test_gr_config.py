@@ -647,16 +647,21 @@ def test_native_yaml_types_match_cli_and_python(
     assert from_cli.model == str(tmp_path)
 
 
-@pytest.mark.parametrize("selector", ["flash_wide", "flash_sliced"])  # type: ignore[misc]
-def test_topk_selection_reaches_cli_and_python_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+@pytest.mark.parametrize("key", ["decode_projection_budget_mb", "head_slice_max_mb"])  # type: ignore[misc]
+def test_projection_budget_reaches_cli_and_python_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
-    settings = {"constraint_mode": "none", "topk_select": selector}
+    settings = {"constraint_mode": "none", key: 256}
     cli = _parser().parse_args(["serve", str(tmp_path), "--gr-config", json.dumps(settings)])
     cli_args = _serve_engine_args(monkeypatch, cli)
     python_args = prepared_engine_args(model=str(tmp_path), gr=settings)
     for args in (cli_args, python_args):
-        assert GRConfig.from_vllm_config(args).deployment.topk_select == selector
+        wire = args.additional_config[GR_CONFIG_KEY]["gr"]
+        assert wire["decode_projection_budget_mb"] == 256
+        assert "head_slice_max_mb" not in wire
+        deployment = parse_gr_config(args).deployment
+        assert not hasattr(deployment, "topk_select")
+        assert deployment.decode_projection_budget_mb == 256
 
 
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:
@@ -730,8 +735,8 @@ def test_native_engine_does_not_inherit_gr_defaults_or_parallelism_limits(
 @pytest.mark.parametrize(
     "overrides",
     [
-        ["--gr-config", '{"result_width":2}'],
-        ["--gr.result_width", "2"],
+        ["--gr-config", '{"result_width":2,"decode_projection_budget_mb":256}'],
+        ["--gr.result_width", "2", "--gr.decode_projection_budget_mb", "256"],
     ],
 )  # type: ignore[misc]
 def test_gr_dispatcher_separates_mode_and_json_configuration(
@@ -757,10 +762,12 @@ def test_gr_dispatcher_separates_mode_and_json_configuration(
     main.dispatch_main()
     assert len(captured) == 1
     assert captured[0]._gr_mode is True
-    assert captured[0].gr == [{"result_width": 2}]
+    assert captured[0].gr == [{"result_width": 2, "decode_projection_budget_mb": 256}]
     args = EngineArgs.from_cli_args(captured[0])
     assert args.model == str(tmp_path)
-    assert GRConfig.from_vllm_config(args).deployment.result_width == 2
+    deployment = GRConfig.from_vllm_config(args).deployment
+    assert deployment.result_width == 2
+    assert deployment.decode_projection_budget_mb == 256
 
 
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]

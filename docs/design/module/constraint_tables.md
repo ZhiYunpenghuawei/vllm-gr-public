@@ -59,8 +59,9 @@ selection.
 
 Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
 via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and
-`gr.head_slice_max_mb` settings. `0` disables tiling without disabling the
-catalog vocabulary window. An explicit positive width skips the automatic row
+`gr.decode_projection_budget_mb` settings. Setting `gr.head_slice` to `0`
+disables tiling and preserves the catalog vocabulary window.
+An explicit positive width skips the automatic row
 threshold but not the eligibility, tile alignment or workspace checks. The
 constrained reducer uses its own alignment, allowing an explicit width of 8192
 for medium windows. It retains full-window FP32 logsumexp and canonical legal

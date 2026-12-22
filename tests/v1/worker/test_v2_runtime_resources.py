@@ -13,6 +13,7 @@ import torch
 
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    close_v2_model_runtime,
     close_v2_runtime,
     get_v2_runtime,
 )
@@ -120,7 +121,7 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
     binding = SimpleNamespace(native_request_id="request-0")
     context = SimpleNamespace(_gr_execution_owner=owner)
     selection_graph = object()
-    workspace = SimpleNamespace(execution_owner=owner, radix_graphs={0: selection_graph})
+    workspace = SimpleNamespace(execution_owner=owner, selection_graphs={0: selection_graph})
     owner.worker = worker
     owner.bindings = (binding,)
     owner.binding = binding
@@ -166,7 +167,7 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
             with pytest.raises(RuntimeError, match="terminal native cleanup"):
                 close_v2_runtime(worker)
             graph.clear.assert_not_called()
-            assert workspace.radix_graphs == {0: selection_graph}
+            assert workspace.selection_graphs == {0: selection_graph}
             assert worker._gr_gpu_stage_runner is owner
         finally:
             resume.set()
@@ -180,11 +181,11 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
         with pytest.raises(RuntimeError, match="terminal native cleanup"):
             close_v2_runtime(worker)
         graph.clear.assert_not_called()
-        assert workspace.radix_graphs == {0: selection_graph}
+        assert workspace.selection_graphs == {0: selection_graph}
     else:
         close_v2_runtime(worker)
         graph.clear.assert_called_once_with()
-        assert workspace.radix_graphs == {}
+        assert workspace.selection_graphs == {}
 
 
 def test_cleanup_releases_generation_and_receipt_without_releasing_model_resources() -> None:
@@ -221,6 +222,33 @@ def test_cleanup_releases_generation_and_receipt_without_releasing_model_resourc
     assert replacement.startup_failures is None
     assert not replacement.runtime_failures and not replacement.capture_failed
     assert replacement.inputs is None and replacement.capture_error is None
+
+
+def test_model_replacement_releases_projection_and_invalidates_shared_plans() -> None:
+    import weakref
+
+    worker = _worker()
+    head = worker.model.lm_head = SimpleNamespace()
+    old = torch.empty((8, 64))
+    old_ref = weakref.ref(old)
+    head._gr_unconstrained_head_layout = (old, object())
+    plans = {(4, 4, 0): object()}
+    bucket = SimpleNamespace(
+        transposed_head=old,
+        decode_logits=torch.empty((4, 64)),
+        execution_owner=None,
+        selection_graphs={},
+        decode_selections=plans,
+    )
+    worker._beam_postprocess_workspaces = SimpleNamespace(keys=(1,), require=lambda _: bucket)
+    del old
+    close_v2_runtime(worker)
+    assert old_ref() is not None and plans
+    close_v2_model_runtime(worker)
+    close_v2_model_runtime(worker)
+    assert old_ref() is None and not plans
+    assert bucket.decode_logits is None
+    assert not hasattr(worker, "_beam_postprocess_workspaces")
 
 
 @pytest.mark.parametrize("native_fails", [False, True])  # type: ignore[misc]

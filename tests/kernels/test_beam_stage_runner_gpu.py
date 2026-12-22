@@ -36,6 +36,7 @@ from vllm_gr.ops.cuda.beam_kv_cache import (
     cache_unshared_kv_graph,
     copy_suffix_kv_graph,
 )
+from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE
 from vllm_gr.v1.beam.dispatch import (
     GR_STAGE_OUTPUT_ATTR,
     GR_WORKER_RESULT_ATTR,
@@ -44,7 +45,6 @@ from vllm_gr.v1.beam.dispatch import (
 from vllm_gr.v1.worker import gr_context as _gr_context
 from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
-    LOCAL_TILE_SIZE,
     SLICE_AUTO,
     GPUBeamStageRunner,
     _batch_finished,
@@ -314,6 +314,51 @@ def test_decode_stages_sample_k_candidates_per_row_when_k_differs_from_w(
     assert final.terminal_result is not None and final.terminal_result.output is not None
     assert state.num_generated_tokens.tolist()[0] == n
     assert 0 < int(state.num_completed[0]) <= state.completed_capacity
+
+
+@pytest.mark.l2
+def test_explicit_keep_overrides_automatic_selection():
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection
+
+    owner = runtime(n=2, candidate_width=1024, unconstrained=True)
+    owner.gr_settings = replace(owner.gr_settings, topk_keep=8)
+    for stage, rows in enumerate((1, 4)):
+        owner._head_buffers.selections[rows, 1024, 0] = DecodeSelection(16)
+        execution = owner.admit(dispatch(metadata(stage, n=2, candidate_width=1024)))
+        if stage:
+            prepare_binding(owner, execution.entries[0])
+        owner.logits = torch.zeros((rows, 4096), dtype=torch.float16, device="cuda")
+        owner.sample().get_output()
+        assert owner.unconstrained_topk_scratch[execution.entries[0].metadata.kind].keep_limit == 8
+
+
+@pytest.mark.l2
+def test_fixed_candidate_selection_matches_actual_projection(monkeypatch):
+    from vllm_gr.v1.worker.cuda import decode_selection as ds
+
+    owner = runtime(n=3, candidate_width=6, unconstrained=True)
+    owner.gr_settings = replace(owner.gr_settings, topk_keep="auto")
+    head = torch.empty((8, 4096), device="cuda", dtype=torch.float16)
+    monkeypatch.setattr(ds, "selection_cache", lambda *args: None)
+    monkeypatch.setattr(ds, "calibrate_selection", lambda *args, **kwargs: ds.DecodeSelection(4))
+    plans = ds.calibrate_workspace(None, "", head, head.new_empty((4, 4096)), (1,), 4, 6, {})
+    assert set(plans) == {(1, 6, 0), (4, 6, 0)}
+    owner._head_buffers.selections = plans
+    for stage in range(3):
+        execution = owner.admit(dispatch(metadata(stage, n=3, candidate_width=6)))
+        if stage:
+            prepare_binding(owner, execution.entries[0])
+        if stage == 2:
+            # The projection fell back to full logits after calibration.
+            plans.clear()
+            plans[4, 6, 1024] = ds.DecodeSelection(32, buffered=True)
+            owner._active_slice_cols = 1024
+        rows = 4 if stage else 1
+        owner.logits = torch.zeros((rows, 4096), dtype=head.dtype, device=head.device)
+        owner.sample().get_output()
+        scratch = owner.unconstrained_topk_scratch[execution.entries[0].metadata.kind]
+        assert scratch.keep_limit == (8 if stage == 2 else 4)
+        assert scratch.local_keys.shape[0] == rows
 
 
 @pytest.mark.parametrize("graph", [False, True])
@@ -855,7 +900,7 @@ def test_transposed_head_allocation_requires_slicing(monkeypatch, slice_setting)
 
 def _assert_sliced_head_non_divisible_vocab_peak_allocation():
     """Measure only allocations made by this projection in a fresh process."""
-    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
+    from vllm_gr.v1.worker.cuda import decode_selection as stage_runner
 
     rows, hidden_size, vocab_size = 2048, 16, 176256
     budget = 128 * 2**20
@@ -869,12 +914,15 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        _unit_temperature=True,
         temperatures=torch.ones(rows, device="cuda"),
     )
 
     # Measure the production projection path independently of Top-K scratch.
     def run():
-        GPUBeamStageRunner._select_from_hidden_slices(owner, hidden, rows, 1, None, (), None)
+        GPUBeamStageRunner._select_from_hidden_slices(
+            owner, hidden, rows, 1, SimpleNamespace(top_k=1), (), None
+        )
 
     with (
         patch.object(stage_runner, "stream_slice", lambda *args, **kwargs: None),
@@ -928,27 +976,23 @@ def test_wide_projection_reuses_only_matching_decode_storage() -> None:
     ready = CUDAEvent(external=True)
     ready.record()
     shared = torch.empty((1024, 32768), device=weight.device, dtype=weight.dtype)
-    buffers = _HeadLogits((weight, ready), weight.device, wide_logits=shared)
+    buffers = _HeadLogits((weight, ready), weight.device, decode_logits=shared)
     owner = SimpleNamespace(
         _head_layout=(weight, ready),
         _head_buffers=buffers,
         _head_slice_request=SLICE_AUTO,
         _head_slice_min_rows=1024,
         _head_slice_max_bytes=128 * 2**20,
-        _flash_temperature_ok=True,
     )
-    assert not buffers.can_project_wide(512)
-    assert not buffers.can_project_wide(2048)
-    assert buffers.can_project_wide(1024)
-    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) == 0
+    assert GPUBeamStageRunner.head_slice_cols(owner, 512) == 0
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) > 0
+    assert GPUBeamStageRunner.head_slice_cols(owner, 2048) > 0
     hidden = torch.randn((1024, 16), device=weight.device, dtype=weight.dtype)
     logits = GPUBeamStageRunner._try_transposed_head_logits(owner, hidden)
     assert logits is not None
     assert logits.data_ptr() == shared.data_ptr()
     assert buffers.full is None
     assert torch.equal(logits, hidden @ weight)
-    owner._flash_temperature_ok = False
-    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) > 0
 
 
 def test_transposed_head_gemm_only_when_slicing_is_requested():
@@ -972,6 +1016,88 @@ def test_transposed_head_gemm_only_when_slicing_is_requested():
     assert tuple(logits.shape) == (rows, vocab_size)
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "sliced,buffered,unit",
+    [
+        (False, False, True),
+        (True, True, True),
+        (True, True, False),
+        (True, False, True),
+        (True, False, False),
+    ],
+)
+def test_decode_rows_reuse_shared_storage(sliced, buffered, unit):
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import allocate_mcap_topk_scratch
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+        _hidden_logits,
+        unconstrained_topk_out,
+    )
+
+    rows, k, vocab, cols = 16, 4, 33056, 16384
+    gen = torch.Generator(device="cuda").manual_seed(104)
+    hidden = torch.randn((rows, 64), device="cuda", dtype=torch.bfloat16, generator=gen)
+    weight = torch.randn((64, vocab), device="cuda", dtype=hidden.dtype, generator=gen)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    layout = (weight, ready)
+    temperatures = (
+        torch.ones(rows, device="cuda") if unit else torch.linspace(0.5, 1.5, rows, device="cuda")
+    )
+    full = hidden.new_full((rows + 1, vocab + cols if buffered else vocab), float("nan"))
+    owner = SimpleNamespace(
+        _head_layout=layout,
+        _head_buffers=_HeadLogits(layout, hidden.device, decode_logits=full[:rows]),
+        _head_slice_request=SLICE_AUTO,
+        _head_slice_min_rows=0 if sliced else 1024,
+        _head_slice_max_bytes=128 * 2**20,
+        _hidden_staging=None,
+        _unit_temperature=unit,
+        dynamic=None,
+        temperatures=temperatures,
+    )
+    owner.head_slice_cols = lambda n: GPUBeamStageRunner.head_slice_cols(owner, n)
+    owner._decode_logits = lambda h: GPUBeamStageRunner._try_transposed_head_logits(owner, h)
+    sc = allocate_mcap_topk_scratch(rows, vocab, k, hidden.device)
+    ids = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    out = (ids, torch.empty_like(ids, dtype=torch.float32), torch.empty_like(ids, dtype=torch.bool))
+    counts = torch.empty(rows, dtype=torch.int32, device="cuda")
+    logits = _hidden_logits(owner, hidden)
+    if sliced:
+        assert logits is None and owner._active_slice_cols == cols
+        if buffered and not unit:
+            with pytest.raises(ValueError, match="unit_temperature"):
+                GPUBeamStageRunner._select_from_hidden_slices(
+                    owner, owner.hidden, rows, k, sc, out, counts, decode_step=1, buffered=True
+                )
+            return
+        GPUBeamStageRunner._select_from_hidden_slices(
+            owner, owner.hidden, rows, k, sc, out, counts, decode_step=1, buffered=buffered
+        )
+    else:
+        assert logits.data_ptr() == full.data_ptr()
+        unconstrained_topk_out(logits, temperatures, k, sc, *out, counts, unit_temperature=unit)
+    assert owner._head_buffers.full is None and owner._head_buffers.slice is None
+    assert full[rows:].isnan().all()
+    expected = tuple(torch.empty_like(t) for t in out)
+    expected_counts = torch.empty_like(counts)
+    if not sliced:
+        reference = torch.mm(hidden, weight)
+        assert torch.equal(full[:rows].view(torch.int16), reference.view(torch.int16))
+        unconstrained_topk_out(
+            reference, temperatures, k, sc, *expected, expected_counts, unit_temperature=unit
+        )
+    else:
+        # Reference streaming uses a separate contiguous tile, including its tail.
+        owner._head_buffers = _HeadLogits(layout, hidden.device)
+        GPUBeamStageRunner._select_from_hidden_slices(
+            owner, owner.hidden, rows, k, sc, expected, expected_counts, decode_step=1
+        )
+    for actual, ref in zip((*out, counts), (*expected, expected_counts), strict=True):
+        assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
+    assert out[2].all() and (counts == k).all()
+
+
 @pytest.mark.parametrize("top_k", [3, 32])
 def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, top_k):
     from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
@@ -993,6 +1119,7 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        _unit_temperature=True,
         temperatures=torch.ones(rows, device="cuda"),
     )
     scratch = allocate_mcap_topk_scratch(rows, vocab_size, top_k, hidden.device)
@@ -1079,7 +1206,11 @@ def test_flash_sliced_probes_before_first_decode(
         DeploymentOptions,
     )
     from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
-    from vllm_gr.v1.worker.cuda import head_projection
+    from vllm_gr.v1.worker.cuda import (
+        decode_selection,
+        gpu_beam_stage_runner,
+        head_projection,
+    )
     from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
         make_load_model_with_beam_postprocess_workspace,
     )
@@ -1092,12 +1223,20 @@ def test_flash_sliced_probes_before_first_decode(
     model.lm_head = torch.nn.Linear(8, vocab, bias=False, device="cuda", dtype=torch.bfloat16)
     weight = model.lm_head.weight
     monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
+    monkeypatch.setattr(gpu_beam_stage_runner, "unconstrained_head_weight", lambda _: weight)
+
+    # Exercise real device detection and candidate construction. Timing every
+    # retention variant would compile unrelated kernels in this startup test.
+    def choose_reference(choices, *args, **kwargs):
+        assert choices[0].backend == "i64"
+        return choices[0]
+
+    monkeypatch.setattr(decode_selection, "_fastest", choose_reference)
     cfg = GRConfig(
         beam_worker_decision=True,
         beam_max_decode_steps=3,
         constraint=ConstraintConfig(mode=ConstraintMode.NONE),
         deployment=DeploymentOptions(
-            topk_select="flash_sliced",
             beam_batch_sizes=(4,),
             beam_width=widths,
             candidate_width=candidates,
@@ -1107,6 +1246,7 @@ def test_flash_sliced_probes_before_first_decode(
     rows = 4 * widths[1]
     k = stage_candidate_width(widths[2], resolve_candidate_width(cfg), per_parent, 2)
     runner = SimpleNamespace(
+        model=model,
         device=weight.device,
         model_config=SimpleNamespace(dtype=weight.dtype, get_vocab_size=lambda: vocab),
         vllm_config=worker_config(
@@ -1122,8 +1262,14 @@ def test_flash_sliced_probes_before_first_decode(
         load(runner)
         pool = runner._beam_postprocess_workspaces
         assert pool.keys[0].top_k == max(candidates)
-        assert pool.require(pool.keys[0]).flash_logits is None
+        plans = pool.require(pool.keys[0]).decode_selections
+        assert plans
         assert mcap._flash_topk_kernel.cache_info().misses == 1
+        # A request-only override cannot trigger a new probe during serving.
+        if per_parent is not None:
+            assert not any(key[:2] == (rows, k) for key in plans)
+            return
+        assert any(key[:2] == (rows, k) for key in plans)
         if not mcap._flash_topk_kernel(weight.device.index):
             pytest.skip("FilteredTopK not available")
         probe.assert_called_once_with()
@@ -1262,7 +1408,7 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
         beam_max_width=1,
         beam_max_decode_steps=2,
         constraint=ConstraintConfig(mode=ConstraintMode.NONE),
-        deployment=DeploymentOptions(topk_select="flash_sliced", head_slice_min_rows=1),
+        deployment=DeploymentOptions(head_slice_min_rows=1),
     )
     runner = CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2)
     runner.vllm_config = worker_config(
@@ -1275,7 +1421,14 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
             lora_config=None,
         ),
     )
-    runner._beam_postprocess_workspaces = object()
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        BeamPostprocessWorkspacePool,
+    )
+
+    pool = runner._beam_postprocess_workspaces = BeamPostprocessWorkspacePool()
+    plans = {(1, 1, 16384): DecodeSelection(8, backend="flash_sliced")}
+    pool.add(SimpleNamespace(key=0, decode_selections=plans))
     runner.speculator = None
     runner.reset_encoder_cache = Mock()
     runner.reset_mm_cache = Mock()
@@ -1296,9 +1449,9 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     owner = SimpleNamespace(
         worker=runner,
         _head_layout=layout,
-        _head_buffers=_HeadLogits(layout, device),
+        _head_buffers=_HeadLogits(layout, device, selections=plans),
         _active_slice_cols=16384,
-        _flash_temperature_ok=True,
+        _unit_temperature=True,
         temperatures=torch.ones(1, device=device),
     )
     # Native kernel-format loading copies parameters without processing quant methods.
@@ -1307,7 +1460,14 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     runner.reload_weights(
         weights_iterator=iter([("lm_head.weight", replacement)]), is_checkpoint_format=False
     )
-    assert head._gr_slice_cache.directory != old_directory
+    assert owner._head_buffers.selections is plans and not plans
+    assert head._gr_slice_cache is None
+    # Only an independently validated plan may enable the cache again.
+    plans[1, 1, 16384] = DecodeSelection(8, backend="flash_sliced")
+    prepare_slice_cache(runner)
+    updated = getattr(head, "_gr_slice_cache", None)
+    assert isinstance(updated, SliceOrderCache)
+    assert updated.directory != old_directory
     assert head._gr_unconstrained_head_layout is layout
     torch.testing.assert_close(layout[0], replacement.T)
     hidden = torch.ones((1, 8), device=device, dtype=head.weight.dtype)
@@ -1323,5 +1483,6 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
         )
     assert candidates[0].item() == 20000
     hp.close_head_slice_workspace(runner)
-    restored = SliceOrderCache(head._gr_slice_cache.directory)
+    assert getattr(head, "_gr_slice_cache", None) is updated
+    restored = SliceOrderCache(updated.directory)
     assert restored.lookup((0, 1, 1, 32768, 16384)) == 1

@@ -132,6 +132,19 @@ def _require_released_v2_runtime(runner: Any) -> None:
 def close_v2_model_runtime(runner: Any) -> None:
     """Release model bindings only on reload, failed model load or shutdown."""
     close_v2_runtime(runner)
+    # Graph profiling reuses this pool, but even a same-shape model load
+    # must allocate and account for its own projection and calibration.
+    pool = getattr(runner, "_beam_postprocess_workspaces", None)
+    if pool is not None:
+        for key in pool.keys:
+            workspace = pool.require(key)
+            workspace.decode_selections.clear()
+            workspace.transposed_head = None
+            workspace.decode_logits = None
+        del runner._beam_postprocess_workspaces
+    head = getattr(getattr(runner, "model", None), "lm_head", None)
+    if head is not None and hasattr(head, "_gr_unconstrained_head_layout"):
+        del head._gr_unconstrained_head_layout
     for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
         processor._gr_vocab_slice = None
     setattr(runner, "_gr_vocab_slice_processors", ())
@@ -161,7 +174,7 @@ def close_v2_runtime(runner: Any) -> None:
     pool = getattr(runner, "_beam_postprocess_workspaces", None)
     if pool is not None:
         for key in pool.keys:
-            pool.require(key).radix_graphs.clear()
+            pool.require(key).selection_graphs.clear()
     for name in (
         "_gr_v2_runtime",
         "_gr_gpu_stage_runner",
@@ -223,7 +236,7 @@ def capture_multibatch_forward(
             batches,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
-            log_radix_summary=not profile_only,
+            log_selection_summary=not profile_only,
         )
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)

@@ -758,19 +758,27 @@ def test_candidate_width_above_beam_width_completes_every_candidate(dtype, steps
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("count", [1, 63, 130])
-def test_final_decode_matches_general_path_and_packs_only_ids_and_scores(count):
+@pytest.mark.parametrize(
+    "count,steps,radix",
+    [(1, 3, False), (63, 3, False), (130, 3, False), (130, 2, True), (130, 2, False)],
+)
+def test_final_decode_matches_general_path_and_packs_only_ids_and_scores(count, steps, radix):
+    from unittest.mock import patch
+
+    from vllm_gr.v1.worker.cuda import beam_final_output
+
     width = 64
     initial = _gpu([np.arange(width)], np.zeros((1, width)))
     ids = np.arange(width * width).reshape(width, width)
     middle = _gpu(ids + 100, np.zeros_like(ids))
     # Non-contiguous validity and tied scores exercise stable parent ordering.
     last = _gpu(ids + 5000, -(ids % 3), (ids % 2 == 1) & (ids < count * 2))
-    reference = _runtime(width=width, steps=3)
-    runner = _runtime(width=width, steps=3)
+    reference = _runtime(width=width, steps=steps)
+    runner = _runtime(width=width, steps=steps, enable_radix_topk=radix)
     for current in (reference, runner):
         current.initialize_from_prefill(*initial)
-        current.advance(*middle)
+        if steps == 3:
+            current.advance(*middle)
         current.advance(*last, final_decode=current is runner)
     assert _completed(reference.state) == _completed(runner.state)
     for name in ("is_finished", "active_mask", "sequence", "beam_scores", "num_active_beams"):
@@ -779,11 +787,16 @@ def test_final_decode_matches_general_path_and_packs_only_ids_and_scores(count):
     binding = SimpleNamespace(state_row=0, item_index=0, session_id="s", native_request_id="r")
     owner = SimpleNamespace(beam=runner, last_work=torch.Event(), copy_stream=torch.cuda.Stream())
     owner.last_work.record()
-    params = BeamBatchParams(width, 3, 0.0, (), True)
+    params = BeamBatchParams(width, steps, 0.0, (), True)
     options = BeamOutputOptions(width, False, True, False)
     output = GPUBeamFinalOutput(owner, binding, params, options)
-    result = materialize_beam_result(output.consume(owner))
-    assert output.final_d2h_bytes == (3 + 1 + width * 4) * 4
+    backend = "beam_radix_topk_out" if radix else "_hierarchical_topk_out"
+    with patch.object(
+        beam_final_output, backend, wraps=getattr(beam_final_output, backend)
+    ) as select:
+        result = materialize_beam_result(output.consume(owner))
+        select.assert_called_once()
+    assert output.final_d2h_bytes == (3 + 1 + width * (steps + 1)) * 4
     assert len(result.output.items[0].sequences) == min(width, count)
     # Reusing the same buffers with lineage enabled must restore the general layout.
     output.reset(owner, binding, params, BeamOutputOptions(width, False, True, True))

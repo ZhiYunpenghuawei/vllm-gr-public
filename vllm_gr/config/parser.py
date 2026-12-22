@@ -38,9 +38,22 @@ def merge_settings(base: Mapping, override: Mapping) -> dict:
     return merged
 
 
+def _gr_settings(values: object) -> dict[str, Any]:
+    """Normalize the former projection budget key before merging each layer."""
+    settings = _mapping(values, "gr")
+    if "head_slice_max_mb" in settings:
+        if "decode_projection_budget_mb" in settings:
+            raise ValueError(
+                "Specify only gr.decode_projection_budget_mb or its alias gr.head_slice_max_mb"
+            )
+        settings["decode_projection_budget_mb"] = settings.pop("head_slice_max_mb")
+    return settings
+
+
 def merge_gr_settings(base: Mapping, override: Mapping) -> dict:
     """Merge GR mappings recursively; explicit values replace inherited values."""
-    inherited = dict(base)
+    inherited = _gr_settings(base)
+    override = _gr_settings(override)
     if override.get("constraint_mode") == "none":
         inherited.pop("constraint_table", None)
     elif "constraint_mode" not in override and isinstance(
@@ -202,7 +215,7 @@ def _decode_gr_config(
     _unknown_keys(document, {"gr", "attention-config"}, "configuration")
     if "gr" not in document:
         raise ValueError("Configuration requires a gr mapping, using default_config.yaml format")
-    gr = _mapping(document["gr"], "gr")
+    gr = _gr_settings(document["gr"])
     _unknown_keys(
         gr,
         set(CONFIG_ATTRIBUTES) | OPTION_KEYS | {"constraint_mode", "constraint_table"},
@@ -236,6 +249,11 @@ def _primitive(value: object) -> object:
     return value
 
 
+_LEGACY_GPU_OPTIONS = frozenset(
+    {"head_slice", "head_slice_min_rows", "unconstrained_head_layout", "topk_keep"}
+)
+
+
 def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
     if not isinstance(config, GRConfig):
         raise TypeError("config must be a GRConfig")
@@ -243,12 +261,18 @@ def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
     options = config.deployment
     for public, attribute in CONFIG_ATTRIBUTES.items():
         value = getattr(config, attribute)
+        if public == "enable_radix_topk" and value == "auto":
+            continue
         # Schedules already determine both capacities. Standalone scalar
         # capacities carry no per-step request defaults.
         if public in CAPACITY_FIELDS and (options.beam_width is not None or value is None):
             continue
         gr[public] = _primitive(value)
-    gr.update({f.name: _primitive(getattr(options, f.name)) for f in fields(options)})
+    for option in fields(options):
+        value = getattr(options, option.name)
+        if option.name in _LEGACY_GPU_OPTIONS and value == option.default:
+            continue
+        gr[option.name] = _primitive(value)
     constraint = config.constraint
     if constraint is not None:
         gr["constraint_mode"] = constraint.mode.value

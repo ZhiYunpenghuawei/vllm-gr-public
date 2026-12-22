@@ -255,7 +255,7 @@ def _worker_snapshot(worker: Any) -> dict[str, Any]:
         "constraint_backend": type(runner.constraint_backend).__name__
         if runner.constraint_backend is not None
         else None,
-        "unconstrained_topk": owner.unconstrained_topk_scratch is not None,
+        "unconstrained_topk": bool(owner.unconstrained_topk_scratch),
         "state_address": state.sequence.data_ptr(),
         "completed": {
             name: getattr(state, "completed_" + name)[row, :count].cpu().tolist() for name in names
