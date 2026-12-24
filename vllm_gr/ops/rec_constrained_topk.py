@@ -14,7 +14,10 @@ from __future__ import annotations
 import torch
 
 from vllm_gr.constraints.scoring import INVALID_LOGIT as _INVALID_LOGIT
-from vllm_gr.constraints.scoring import score_selected_tokens
+from vllm_gr.constraints.scoring import (
+    score_selected_tokens,
+    validate_temperature_shape,
+)
 from vllm_gr.constraints.validity import constraint_prefix_ranges
 
 
@@ -78,6 +81,8 @@ def _bucketed_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Process wide degree ranges in geometric buckets."""
     rows = logits.size(0)
+    # A short vector can match each bucket's size and silently score the wrong rows.
+    validate_temperature_shape(temperatures, rows)
     tokens = torch.empty((rows, top_k), dtype=torch.int64, device=logits.device)
     probs = torch.empty((rows, top_k), dtype=torch.float32, device=logits.device)
     remaining = torch.ones(rows, dtype=torch.bool, device=logits.device)
@@ -101,7 +106,7 @@ def _bucketed_topk(
             )
             row_temps = (
                 temperatures.index_select(0, row_indices)
-                if temperatures.dim() > 0 and temperatures.numel() == rows
+                if temperatures.numel() > 1
                 else temperatures
             )
             row_tokens, row_probs = _finish_topk(
@@ -138,8 +143,8 @@ def rec_constrained_topk_torch(
     if top_k <= 0:
         raise ValueError("top_k must be positive")
     rows = logits.size(0)
-    if logits.device.type == "npu" and temperatures.shape in ((1, 1), (rows, 1)):
-        temperatures = temperatures.squeeze(1)
+    if logits.device.type == "npu":
+        temperatures = temperatures.reshape(-1)
     if current_step == 0:
         allowed = first_token_ids.reshape(-1)
         width = max(top_k, allowed.numel())

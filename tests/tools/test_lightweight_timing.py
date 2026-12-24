@@ -16,7 +16,7 @@ INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "scenario", ["legacy-parent-absent", "dependency-absent", "native-ascend"]
+    "scenario", ["legacy-parent-absent", "dependency-absent", "preloaded-runner", "native-ascend"]
 )
 def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
     checkout = tmp_path / "checkout"
@@ -34,7 +34,21 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
         "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
         "assert run_beam_decision_candidates() == 'legacy'\n"
     )
-    if scenario == "native-ascend":
+    if scenario == "preloaded-runner":
+        files["vllm_gr/v1/worker/__init__.py"] = ""
+        files["vllm_gr/v1/worker/npu/__init__.py"] = ""
+        files["vllm_gr/v1/worker/npu/beam_decision.py"] = files.pop(
+            "vllm_gr/v1/beam/beam_decision.py"
+        )
+        files["vllm_gr/v1/worker/npu/npu_beam_stage_runner.py"] = (
+            "from .beam_decision import run_beam_decision_candidates\n"
+        )
+        invoke = (
+            "from vllm_gr.v1.worker.npu import npu_beam_stage_runner as runner\n"
+            "import sitecustomize\n"
+            "assert runner.run_beam_decision_candidates() == 'legacy'\n"
+        )
+    elif scenario == "native-ascend":
         files["vllm_gr/platforms/__init__.py"] = "def npu_platform_plugin(): return 'native'\n"
         files["vllm_gr/platforms/npu/__init__.py"] = ""
         files["vllm_gr/platforms/npu/beam_runner.py"] = (

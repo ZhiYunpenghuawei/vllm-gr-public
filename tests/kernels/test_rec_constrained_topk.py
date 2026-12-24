@@ -124,4 +124,30 @@ def test_rec_constrained_topk_bucketed_degree_bounds(step: int) -> None:
     torch.testing.assert_close(explicit, auto, rtol=0, atol=0)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("step", [1, 2])  # type: ignore[misc]
+def test_rec_constrained_topk_bucketed_temperatures(step: int) -> None:
+    # Each bucket has two rows, but temperatures belong to the full batch.
+    logits = torch.arange(5, dtype=torch.float32).repeat(4, 1)
+    inputs = (
+        logits,
+        torch.tensor([[1, 1], [2, 1]] * 2, dtype=torch.int32)[:, :step],
+        torch.tensor([1, 2], dtype=torch.int32),
+        torch.tensor([0, 0, 4, 6, 6, 6], dtype=torch.int32),
+        torch.tensor([1, 2, 3, 4, 1, 2], dtype=torch.int32),
+        torch.tensor([6, 7, 8, 9, 11, 12], dtype=torch.int64),
+        torch.tensor([0, 4, 5, 6, 7, 9, 10], dtype=torch.int32),
+        torch.tensor([1, 2, 3, 4, 1, 1, 1, 1, 2, 1], dtype=torch.int32),
+    )
+    temps = torch.tensor([1.0, 2.0, 0.5, 3.0])
+    for invalid in (temps[:2], temps[None, :]):
+        with pytest.raises(ValueError, match="temperatures"):
+            rec_constrained_topk(*inputs, invalid, step, 1)
+
+    tokens, scores = rec_constrained_topk(*inputs, temps, step, 1)
+    assert tokens.tolist() == [[4], [2], [4], [2]]
+    expected = (logits / temps[:, None]).log_softmax(dim=1)
+    torch.testing.assert_close(scores, expected.gather(1, tokens))
+
+
 pytestmark = pytest.mark.cpu_test

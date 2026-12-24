@@ -433,24 +433,33 @@ def test_direct_topk_normalizes_over_legal_continuations() -> None:
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("step", [0, 1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize("broadcast", [False, True])  # type: ignore[misc]
-def test_direct_topk_accepts_column_temperatures(step: int, broadcast: bool) -> None:
+@pytest.mark.parametrize("top_k", [1, 2])  # type: ignore[misc]
+def test_direct_topk_temperature_shapes(step: int, top_k: int) -> None:
     from tests.helpers.npu import require_npu
     from vllm_gr.ops import rec_constrained_topk
 
     require_npu()
     device = torch.device("npu:0")
-    # With K=1, the four and two legal continuations use separate buckets at step 1.
+    # At steps 1 and 2, degrees [4, 2, 4, 2] split into two buckets only for K=1.
     root = [(1, i, 0) for i in range(1, 5)] + [(2, 1, 0), (2, 2, 0)]
-    root += [(1, 1, 1), (2, 1, 1)]
+    root += [(1, 1, i) for i in range(1, 4)] + [(2, 1, 1)]
     table = _table([root], vocab_size=6)
     tables = [torch.tensor(array, device=device) for array in npu_trie_arrays(table, 0)]
-    logits = torch.arange(6, dtype=torch.float32, device=device).repeat(2, 1)
-    prefixes = torch.tensor([[1, 1], [2, 1]], device=device)
-    temps = torch.tensor([2.0] if broadcast else [1.0, 2.0], device=device)
-    vector = rec_constrained_topk(logits, prefixes, *tables, temps, step, 1)
-    column = rec_constrained_topk(logits, prefixes, *tables, temps[:, None], step, 1)
-    torch.testing.assert_close(column, vector, rtol=0, atol=0)
+    logits = torch.arange(6, dtype=torch.float32, device=device).repeat(4, 1)
+    prefixes = torch.tensor([[1, 1], [2, 1]] * 2, device=device)[:, :step].contiguous()
+
+    def select(temps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, scores = rec_constrained_topk(logits, prefixes, *tables, temps, step, top_k)
+        return tokens, scores
+
+    temps = torch.tensor([1.0, 2.0, 0.5, 3.0], device=device)
+    with pytest.raises(ValueError, match="temperatures"):
+        select(temps[:2])
+    vector = select(temps)
+    for shape in ((4, 1), (1, 4), (2, 2)):
+        torch.testing.assert_close(select(temps.reshape(shape)), vector, rtol=0, atol=0)
+    torch.testing.assert_close(select(temps[1:2, None]), select(temps[1:2]), rtol=0, atol=0)
+    torch.testing.assert_close(select(temps[:0]), select(temps[:1]), rtol=0, atol=0)
 
 
 @pytest.mark.l2  # type: ignore[misc]
