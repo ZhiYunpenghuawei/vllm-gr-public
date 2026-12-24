@@ -2,47 +2,36 @@
 
 本文是 [RFC #1274](https://github.com/vllm-project/vllm-gr/issues/1274#4-proposed-grmodelstate-architecture) 和[详细实施方案](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-8018212654)的中文版本，结合了[架构评审](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7987972463)和[补充讨论](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7988121447)。原有 Beam 路径引用 `aaadfe6c`，阶段与算子引用 `4347073e`，在审接入代码标注各自 PR 的版本。
 
-> **设计提案**
-> 改模型层和前向计算，在模型类里写 `forward`。改 Beam 选择规则，在一个 Sampler 里组织算子。对已有商品打分，准备额外输入并直接返回候选分数。每个 Worker 负责设备执行。
+**先看调用方想拿到什么结果。** 引擎创建调度器之前定好任务。每个 Worker 都用同一份 GR 状态类的代码，各建一个实例。模型类负责 `forward`，前向结束后只走下面一条路。
 
-| 想了解什么 | 建议先读 |
-| --- | --- |
-| MiniOneRec 和 HSTU 现在分别要改什么 | 第一节 |
-| 模型要写哪些方法，怎么用已有算子 | 第二节和[单文件示例](gr_model_state.py) |
-| 怎么选任务和后端，参数怎么传 | 第三、四节 |
-| 第一次、第二次 Decode 怎么区分，Ranking 怎么结束 | 第五节 |
-| 怎么验证，GPU 和 NPU 各改哪里，任务怎么分 | 第六至九节 |
+| 想拿到的结果 | 模型开发者写什么 | Runner 接着做什么 |
+| --- | --- | --- |
+| 像 OneRec 一样生成路径 | 用默认搜索，或只写**一个** `BeamSampler.__call__`，为每个父节点选出最多 K 个 token | 每个请求保留最多 W 条路径，更新一次历史，按需准备下一步 KV。末步可重排完整路径，再返回 N 条 |
+| 像 Dense HSTU 一样给商品打分 | `prepare_inputs` 补充输入，`process_output` 收齐每个候选的分数 | 按输入顺序返回全部分数，一次结束。不采样，也不更新 Beam |
+
+**GPU 和原生 Ascend 今天对外行为完全一样吗？** 不完全一样。部分请求和返回格式已经共用，投影范围、约束表路由、同分顺序和支持的形状仍需逐路径核对。第三节列出本版拟开放的 **6 个候选计算函数、1 个组合入口、1 个决策函数、2 个打分辅助函数**。后端可以融合计算。
+
+看模型怎么接入，读第一、二节。看每个函数的输入、输出、底层实现和两端差异，读第三节。请求传输与阶段判断在第四、五节，验证和改造分工在第六至九节。
 
 ## 一、公共层和硬件后端怎样分工
 
 ```mermaid
-flowchart TB
-    Config["引擎启动 · 确定任务及支持的配置"] --> S["调度器 · 组批、下发与完成请求"]
-    S --> W["Worker · 原生输入加 GRModelState.prepare_inputs"]
-    W --> F["Model.forward · 模型层与注意力"]
-    F --> T{"按启动时确定的任务执行"}
-    T -->|约束表 Beam| A["已绑定的 BeamSampler(ctx) · 一份 BeamDecision"]
-    T -->|候选打分| B["State.process_output · 保留全部候选分数"]
-    A --> U["更新一次 Beam 历史和必要的后继 KV"]
-    U -->|还有下一步| S
-    U -->|末步| O["返回有序路径和原始累计对数概率"]
-    B --> V["逐请求返回分数并结束 · 新增 token 数为零"]
-    A -.-> P["公共 GR 函数与已有平台工厂"]
-    B -.-> P
-    F -.-> P
-    P --> G["CUDA V2 · 本地算子、缓冲区与设备流"]
-    P --> N["原生 Ascend · 本地算子、缓冲区与设备流"]
+flowchart TD
+    S["调度器 · 请求身份和进度"] --> R["Worker · 原生输入 + state.prepare_inputs"]
+    R --> F["模型类的 forward"]
+    F -->|Beam · 按父节点取行| X["一个 Sampler · 每个父节点选 K 个候选"]
+    X --> D["BeamDecision · 动作和候选"]
+    D --> U["Runner 提交一次 · 每个请求保留 W 条路径"]
+    U -->|还要生成| S
+    U -->|末步| T["按需重排，再返回 N 条路径"]
+    F -->|Ranking · 保留全部候选行| Y["state.process_output"]
+    Y --> Z["返回所有候选分数，新增 token 为零"]
 ```
 
-**两个平台共享什么？** 模型包提供一份 Python 类定义，每个 Worker 各自创建实例。CUDA 保留原生 vLLM `ModelState`，Ascend 保留本地 Runner 状态。两边都可以绑定相同的模型接口，无需相互继承。任务类型在构造调度器前就确定，稍后加载模型时才绑定具体实现。图中画的是职责，设备端仍然可以融合投影或更新。
+**两个平台共享什么？** 模型包提供一份 Python 类定义，每个 Worker 各自创建实例。CUDA 保留原生 vLLM `ModelState`，Ascend 保留本地 Runner 状态。两边都可以绑定相同的模型接口，无需相互继承。任务类型在构造调度器前就确定，稍后加载模型时才绑定具体实现。
 
-| 谁负责 | 具体工作 |
-| --- | --- |
-| Model | Embedding、`forward`、Attention 层和输出头。改这些计算就改模型类。 |
-| `GRModelState` | 按请求身份保存参数，准备额外前向输入，按任务绑定采样器或提供结果处理。 |
-| Beam 采样器 | 一个可调用对象组合候选选择算子，返回决策。它没有 Beam 和 KV 存储的写权限。 |
-| 调度器和 Runner | 校验任务、阶段、容量和取消状态，只执行适用的分支，发布一次结果。 |
-| 硬件后端 | 计算实现、掩码、局部到全局 ID 映射、缓冲区、设备流、图和 KV 写入。 |
+<details>
+<summary>代码位置、平台支持范围和依赖方向</summary>
 
 [CUDA V2 对待采样的 GR 调度有独立路由](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/worker/runner.py#L119-L132)。只给 vLLM 安装 `custom_sampler()` 无法覆盖这条路径。原生 Ascend 也有独立的执行和采样入口。两个 Runner 通过适配器调用同一套 GR 扩展接口。
 
@@ -65,6 +54,8 @@ flowchart TB
 本规划覆盖 CUDA V2 和原生 Ascend。假设某条模型规则需要在 Top-K 前执行一个新谓词，目前只有 CUDA 实现了该能力，那么该规则可以先在 CUDA 运行。原生 Ascend 在执行前明确报告缺失的能力，其他使用默认规则的请求仍可正常运行。
 
 模型专属的设备算子可由接入方提供，也可以由相应后端的维护者协助实现。框架只验证各后端已声明支持的组合。其他硬件的迁移、具体模型接入和业务精度评测都不属于这五项任务。
+
+</details>
 
 ### 以 MiniOneRec 为例，接入新模型要改哪些代码
 
@@ -198,7 +189,7 @@ class CatalogState(GRModelState):
         return CatalogSampler()
 ```
 
-`CatalogState` 在加载时返回采样器。执行时，`constrained_topk` 在截断候选之前执行可选的过滤。从 [7, 8, 9, 10] 排除 8 再取前三个，得到 [7, 9, 10]。第六节的模拟先验只改变最终顺序。CPU 示例用元组和整数演示，设备实现将排序键写进预分配的工作区。
+`CatalogState` 在加载时返回采样器。执行时，`constrained_topk` 在截断候选之前执行可选的过滤。从 [7, 8, 9, 10] 排除 8 再取前三个，得到 [7, 9, 10]。第六节的模拟先验只改变最终顺序。CPU 示例用元组和 Python 数值演示，设备实现将排序键写进预分配的工作区。
 
 **想增加前向参数并返回分数，只重写这两个方法。** 选择 Ranking 任务后，无需构造采样器。
 
@@ -221,7 +212,6 @@ class MyRanker(ExistingRankingModel):
     def get_gr_model_state_cls():
         return HSTUState
 
-
 def bind_task(task, state):
     if task == "beam":
         return state.custom_sampler(BeamSampler())
@@ -230,9 +220,9 @@ def bind_task(task, state):
     raise ValueError("incompatible task and GR state")
 ```
 
-### 模型怎样组合 GR 算子
+## 三、模型可以调用的十个函数
 
-**算子要拆到什么粒度？** 每个可复用的计算能力提供一个 Python 函数。模型可以直接导入 GR、PyTorch 和 vLLM 的函数，在一个采样函数内自由组合。例如，下面展开完整窗口上的 Beam 候选选择。函数名均为提议，模型在绑定时声明需要完整窗口和末步过滤。
+**一个采样函数，两种写法。** 顺序不变时直接用 `constrained_topk(ctx, before_top_k=spec)`。想在中间插入自己的逻辑时，再把它展开成第 1～6 个函数。两种写法最后都把候选交给第 8 个函数，不能再跑一遍选择。下面的写法要求后端支持完整投影窗口和末步过滤。
 
 ```python
 def __call__(self, ctx):
@@ -245,110 +235,94 @@ def __call__(self, ctx):
     return beam_decision(ctx, topk_candidates(legal, ctx.request.top_k))
 ```
 
-`window_log_softmax` 只在投影窗口的真实列上归一化。后面两个掩码只改变候选资格。各函数同时传递有效列、全局 ID 和分数，`topk_candidates` 返回带有效标记的 `SelectionResult`。默认的 `constrained_topk(ctx, before_top_k=...)` 可以分块融合这些操作，前提是保持同样的归一化范围，并在每块局部截断之前过滤。需要完整窗口时必须校验显存预算，不能暗中展开完整 logits。
+**先跟一行数据走一遍。** 全局 ID 是 `[7, 8, 9, 10, 11, pad]`。假设温度处理后五个真实 token 的概率是 `[.40, .25, .15, .12, .08]`。为了方便看，表里用概率表示，接口传递的是对数概率。
 
-| 现有实现 | 如何让同一份 Sampler 使用 |
-| --- | --- |
-| [公共选择契约](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/backend.py#L147-L168)、[CUDA](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/cuda_backend.py#L119-L121) 和 [Ascend](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L643-L651) | 复用 `select_request(logits, request)` 语义。CUDA 流式投影、预分配输出与 Ascend 行分组由后端适配。 |
-| [公共 Python 函数](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/__init__.py#L6-L31)和[按设备分发](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/rec_constrained_topk.py#L248-L319) | 复用兼容函数，模型代码不判断设备类型。普通 PyTorch 表达式无需额外注册。 |
-| [已有 torch.library 注册](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/onerec_decode.py#L580-L617)和[原生 xLLM 选择](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/ops/xllm_beam.py#L66-L104) | 保留优化实现。按分发、编译和原地修改语义决定是否注册自定义算子。统一函数名本身不保证调用 xLLM 或支持捕图。 |
-
-只有后端适配器可以写入 Beam 历史、迁移 KV、复用工作区和发布结果。模型调用的算子不会获得可写会话。
-
-## 三、先选任务，再绑定模型和投影
-
-**两次选择发生在不同时间。** 创建调度器之前，先根据可信的引擎配置和模型声明的能力确定任务。保留 `ModelFeatures` 管理加载前配置。任务、注意力实现和调度策略不兼容时提前拒绝。普通生成保留原路径。模型加载完成后，每个 Worker 再校验并绑定一次具体的 GR 实现。单条请求不能改变任务或加载代码。
-
-| 路径 | 前向之前 | 本次只走一条结果路径 |
+| 做完哪一步 | 还可以选哪些 ID | 发生了什么 |
 | --- | --- | --- |
-| 约束表 Beam | 原生输入加可选 GR 参数和只读阶段信息 | 每个产生候选的阶段调用一次已绑定的 GR 采样器，提交一次决策。 |
-| 候选打分 | 完整输入、请求偏移、候选数和当前请求参数 | 把原始输出的所有行交给 `process_output`，返回分数并结束。Beam 更新和新增 token 都为零。 |
+| 1～3 投影、温度、对数归一化 | 7、8、9、10、11 | 填充列不参与，五个真实 token 的概率和为 1 |
+| 4 查约束表 | 7、8、9、10 | 当前前缀后面不能接 11。7 的概率仍是 .40 |
+| 5 加模型自己的过滤条件 | 7、9、10 | 在截断前去掉 8 |
+| 6 取 K = 3 | 7、9、10 | 返回 `log([.40, .15, .12])` 和三个有效位。如果先取前三名再过滤，就丢了 10 |
+| 8 交回决策 | 同样三个候选 | 到这里还没有改父节点和 KV |
 
-GR 的 `custom_sampler(default)` 返回一个 GR 可调用对象。vLLM 的[原生接口](https://github.com/vllm-project/vllm/blob/86057816a993ee69884bd171e6dc5def9497b5ac/vllm/v1/worker/gpu/model_states/interface.py#L263-L275)可以返回采样器组合或 `None`。两者独立。下面的选择器和投影流程图只适用于 Beam。
+每个父节点都这样选。假设一个请求有两个父节点，K = 3，就有最多六个子节点。Runner 给每个子节点加上父路径的累计对数概率，**在一个请求内部**选出 W = 2 条路径。若已到末步且 N = 1，可先看完这两条再重排，最后返回一条。候选打分模型跳过整段搜索。
 
-```mermaid
-flowchart TD
-    L["加载主干模型及可用的原生状态"] --> R["每个 Worker 选择一次推荐规则"]
-    R --> V["校验规则来源、投影与原生采样器的组合"]
-    V --> A["准入检查 · 表版本、阶段、精度、宽度、附加参数"]
-    A --> X{"是否有兼容的选择路径？"}
-    X -->|隐藏状态| H["选择器负责一次投影"]
-    X -->|已有 logits| P["复用窗口和 token 映射"]
-    X -->|无可用路径| E["拒绝执行，指出后端、阶段和缺失能力"]
-    H --> T{"是否要求在 Top-K 前过滤？"}
-    P --> T
-    T -->|否| K["每个父节点选出至多 K 个有效候选"]
-    T -->|是| F["在丢弃候选之前应用谓词"]
-    F --> K
-    K --> O["全局 token ID、模型对数概率、掩码和有效数"]
-```
+### 3.1 每个函数收什么、返回什么
 
-### 3.1 加载时决定使用哪份规则
+B 个请求，每个请求有 I 个输入父节点，有效执行行数 `R = B × I`，Prefill 时 I = 1。V 是窗口存储宽度，H 是隐藏维度。拟将公共函数从 `vllm_gr.ops` 导出，使用上下文绑定的实现或按张量设备分发。窗口随数值一起保存全局 ID 映射和真实列掩码。合法集合还保留候选资格和表内次序。这些是逻辑上的中间结果，融合实现无须每步分配一份张量。
 
-拟在 Worker 中提供 `bind_gr_model_state(model, *, native_state, adapter, deployment_key=None) -> GRModelState`。没有原生 vLLM GPU 状态的后端允许传入 `native_state=None`。
+| 编号 | 拟开放的 Python 函数 | 输入和处理逻辑 | 输出 |
+| --- | --- | --- | --- |
+| 1 | `project_once(ctx)` | 按执行顺序传入隐藏状态 `[R,H]` 和已验证的输出头，或已投影的 logits 及映射。保留模型头的缩放和软截断 | 输出头支持精度的 logits 窗口 `[R,V]`。前者投影一次，后者直接复用 |
+| 2 | `apply_temperature(window, temperatures)` | 有限非负 FP32 温度，`[1]` 全局共用或 `[R]` 逐行提供。真实列除以温度一次，0 表示不缩放 | FP32 缩放窗口 `[R,V]` |
+| 3 | `window_log_softmax(scaled)` | 每行减去**约定投影窗口中所有真实列**的 logsumexp。当前不能选的 token 也参与 | FP32 模型对数概率 `[R,V]`。下面两次过滤都不重新归一化 |
+| 4 | `apply_constraint(ctx, scores)` | 根据 int32 前缀 `[R,3]`、选择步号 0～2、每行的根节点和绑定的约束表，用全局 ID 查合法后继 | 分数、逻辑形状为 `[R,V]` 的资格掩码和表内次序，可稀疏表示 |
+| 5 | `filter_candidates(eligible, spec)` | 把当前合法集合与按请求提供的过滤条件取交集。条件作用于全局 ID，未提供时原样返回 | 同一表示，可选项只会减少或不变，分数不变 |
+| 6 | `topk_candidates(eligible, k)` | 每个父节点按对数概率降序取最多 K 个。参考实现同分按约束表顺序 | `SelectionResult` 含 int32 全局 ID、FP32 对数概率、布尔有效位，均为 `[R,K]` |
+| 7 | `constrained_topk(ctx, *, before_top_k=None)` | 从 `ctx.request` 取参数，组合 1～6。可选条件放在第 5 步，在任何不可逆截断之前执行 | 与 6 相同。语义等价时可流式计算或融合 |
+| 8 | `beam_decision(ctx, candidates, *, rerank=None)` | 读取阶段，仅在末步附上模型可选的重排函数 | `BeamDecision(action, candidates, rerank)`。Prefill 请求初始化，Decode 请求推进。自身不写状态 |
+| 9 | `build_ranking_batch(ctx, requests)` | 按本批顺序查请求身份，读取原始输入偏移 q、用户 ID 和各请求候选数 C | `RankingBatch` 含 B 个用户 ID、候选数和原始行范围 `[q[i+1]-C_i, q[i+1])` |
+| 10 | `collect_scores(ctx, model_output)` | 按 9 的范围从逐位置输出取分数。Dense HSTU 对 L 个原始输入位置给出逻辑形状 `[L,1]` 的结果 | `RankingOutput` 含请求身份、原始候选 ID、FP32 分数，每段长度 `C_i`，保留重复项，新增 token 为零并结束 |
 
-解析顺序如下。
+### 3.2 这十个函数今天分别由什么代码实现
 
-1. 部署配置显式指定了受信任的实现时，在允许列表中解析并检查兼容性。未知名称或不兼容组合直接报错。
-2. 没有显式配置时，使用模型包可选的 `get_gr_model_state_cls()`。
-3. 两者都没有时，兼容的约束表请求使用默认 `GRModelState`。
+下表逐项对应 `4347073e` 中**实际承担这部分工作的代码**。有的步骤在一个大算子内部。第 9、10 项对应单独标出的在审 PR。最后一列按源码判断调用方能看到的行为。
 
-这样，使用同一个 Qwen 主干的不同检查点可以选择不同规则。`get_model_state_cls()` 仍由 vLLM 自己解析，普通生成保留原生采样器。配置和请求不得传入任意 Python 导入路径。
+| 函数 | GPU · CUDA V2 现状 | NPU · 原生 Ascend 现状 | 今天对外完全一样吗 |
+| --- | --- | --- | --- |
+| 1 · `project_once` | [Prefill 恢复行顺序并调用模型头](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py#L260-L274)。[满足条件的输出头](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/worker/cuda/head_projection.py#L37-L74)可[分块做矩阵乘](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/worker/cuda/streaming_constrained_head.py#L48-L130) | [完整输出头](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/model_runner.py#L557-L562)，或[按阶段抽取权重](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L172-L248)做线性投影、可选软截断、缩放和填充 | 有条件。真实 ID 集合和输出头运算必须一致。若索引窗口只含子集，分母会变。流式路径可能没有完整张量 |
+| 2 · `apply_temperature` | [Triton 内部](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/rec_constrained_topk.py#L322-L342)转 FP32 并除以温度 | [封装层](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L504-L528)把 BF16 logits 提升到 FP32，温度传给 xLLM | [输入约定相同](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/backend.py#L110-L130)。两端目前都不单独返回缩放张量。0、逐行温度和舍入需真机核对 |
+| 3 · `window_log_softmax` | 在投影窗口上[在线归约或读取分块统计量](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/rec_constrained_topk.py#L346-L389) | [就绪检查](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L463-L472)使用[按合法集合计算的参考值](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/readiness.py#L272-L281) | [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 正在修复这个 bug。以 3.1 的统一规则为准 |
+| 4 · `apply_constraint` | [按根节点和前缀查表](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/rec_constrained_topk.py#L299-L321)，抽取合法列 | [按根节点分组](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L589-L613)，转换紧凑前缀，按[原始 CSR 表重建有效位](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L529-L559) | 合法后继定义一致。需核对根路由、全局 ID 和空前缀。最终 K 列的有效位无法替代第 5 步前的完整资格集合 |
+| 5 · `filter_candidates` | [候选选择入口](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L984-L1020)没有通用模型谓词 | [表约束算子](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L517-L528)同样没有这个参数 | 两端都缺通用入口。只有存在等价实现时才可启用，否则提前拒绝 |
+| 6 · `topk_candidates` | [最后一次 Top-K](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/rec_constrained_topk.py#L390-L458)同分按表内偏移排序，返回全局 ID | xLLM 返回 ID 和分数，适配层补有效位，[局部 ID 映回全局一次](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L543-L559) | 适配后字段能对齐。截断边界同分、无效槽行为还需验证 |
+| 7 · `constrained_topk` | 有 [`select_request`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/cuda_backend.py#L119-L120)。高频路径可流式投影或写入预分配输出 | [`select_request`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L643-L651)适配主机根 ID。[Runner](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/beam_runner.py#L417-L449)另有 SID 词表和无约束分支 | 表约束已有共用的[请求和结果类型](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/backend.py#L77-L96)。当前接收已投影 logits，没有通用 `before_top_k` |
+| 8 · `beam_decision` | Runner 内选择[固定宽度](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/worker/cuda/beam_search_runner.py#L693-L760)或[动态宽度](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/beam/dynamic_width.py#L347-L396)更新 | [标准路径](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/beam_state.py#L53-L100)或 [xLLM](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/ops/xllm_beam.py#L26-L129)返回已更新状态和父索引 | 暂无共同的更新前返回值。同一动作对应的分组、工作区和 KV 写入可不同 |
+| 9 · `build_ranking_batch` | [#1146](https://github.com/vllm-project/vllm-gr/blob/4d5430754f32a691cd648253e732cacb01bdef92/vllm_gr/v1/worker/ranking_v2.py#L50-L121)按合批后的输入计算候选数和原始行范围 | [#1148](https://github.com/vllm-project/vllm-gr/blob/a661bc14f2cce0c7ea593623f41be0d2b13dea8b/vllm_gr/platforms/npu/model_runner.py#L417-L450)在本地 Runner 传递打分参数 | PR 中逻辑字段一致，输入适配和支持配置不同 |
+| 10 · `collect_scores` | [#1146](https://github.com/vllm-project/vllm-gr/blob/4d5430754f32a691cd648253e732cacb01bdef92/vllm_gr/v1/worker/cuda/v2/ranking.py#L81-L92)在采样入口交付分数 | [#1148](https://github.com/vllm-project/vllm-gr/blob/a661bc14f2cce0c7ea593623f41be0d2b13dea8b/vllm_gr/platforms/npu/model_runner.py#L661-L674)保留所有行，复用[公共打包逻辑](https://github.com/vllm-project/vllm-gr/blob/4d5430754f32a691cd648253e732cacb01bdef92/vllm_gr/v1/worker/ranking_common.py#L77-L118) | 目标顺序和传输的 FP32 分数格式一致。两端还需适配结构化结果，不能据此认定注意力计算数值一致 |
 
-加载时还要把 `compute_sample_logits` 和 `custom_sampler` 配对检查。有的原生采样器接收隐藏状态并自行投影。如果把隐藏状态交给期望 logits 的选择器，就会误解输入。只有已有的投影检查证明快速路径等价时，才允许绕过模型自定义的 `compute_logits`。
+### 3.3 什么情况下才算两端一致
 
-### 3.2 请求准入时检查具体能力
+- **选择范围。** 先比真实全局 ID 集合和输出头计算。紧凑投影若只保留合法列，必须另有正确分母或改走已验证的等价路径。需要完整窗口时须声明内存需求。CUDA 流式实现可以分块累计统计量、收集候选，最后统一选一次。将来若提前分块截断，过滤也必须提前。
+- **有效数。** 以 `valid_mask` 为准。[返回值](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/constraints/backend.py#L206-L214)可以省略 `valid_counts`，提供时要求 `valid_counts[r] = sum(valid_mask[r]) ≤ K`。[CUDA 内部计数](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/rec_constrained_topk.py#L450-L458)可能是截断前的合法后继数。四个合法项取前三，返回有效数是三。只有一个合法项，就只有一个有效位。空行不能凭填充值产生子节点。
+- **顺序。** 有效全局 ID、父节点、掩码和顺序要逐项相同，对数概率按记录的精度容差比较。候选同分按表序，累计分同分先按请求内父节点和候选次序选出赢家，再按执行需要分组。[动态 Top-K](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/beam/dynamic_width.py#L347-L396)和[按父节点顺序稳定选择](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/ops/beam_kernel.py#L180-L256)不能直接证明同分截断一致。必须验证、改用等价实现或拒绝该组合。对截断后的结果再排序，找不回被丢掉的同分项。
+- **算分验收。** 端到端对齐以包含第 3 项修复的版本为准。T1～T3 可以先用固定对数概率验证下游行为，五项任务都不承担该修复，也不保留第二种算分模式。
 
-对于 Beam，绑定时缓存静态检查结果。准入时逐阶段确认约束表版本、ID 映射、精度、输入和输出宽度、候选数、返回数、请求参数及重排能力。根据绑定的采样器所声明的能力 判断是否需要末步重排，并预先校验依赖的设备函数和参数类型。
+### 3.4 现有五个导出函数如何处理
 
-模型始终需要的能力缺失时，在绑定阶段拒绝。仅特定请求启用的能力缺失时，拒绝受影响的请求。错误至少要说明后端、阶段和缺失的操作，例如 `backend=ascend stage=terminal missing=pre_top_k_filter`。自定义采样器不能在执行中临时引入未声明的重排函数。
+<details>
+<summary>展开查看五个已有导出函数的输入、输出和注册情况</summary>
 
-### 3.3 选择器只接受一种已确认的输入
+[现有五个 Python 导出](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/__init__.py#L6-L31)继续保留。其中三个在解码实现中显式声明了 [torch.library 接口](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/onerec_decode.py#L580-L617)。公共函数内部可以用普通 PyTorch、已注册算子或后端专用实现。注册本身不能保证调用原生 xLLM 或支持捕图。
 
-以下两个输入类型由适配器使用。模型在两条路径上都调用 `constrained_topk(ctx)`。
-
-```python
-@dataclass(frozen=True, slots=True)
-class HiddenStates:
-    rows: Tensor                  # [R, H], 已恢复为执行行顺序
-    head: BoundProjection         # 校验过的流式投影或完整投影
-
-@dataclass(frozen=True, slots=True)
-class ProjectedLogits:
-    rows: Tensor                  # [R, V_storage]
-    window: TokenWindow           # 有效列与全局 token ID 的映射
-
-def bind_selector(source: HiddenStates | ProjectedLogits,
-                  request: SelectionRequest, *, outputs: SelectionResult,
-                  options: PromptOptionsView) -> Selector: ...
-```
-
-`TokenWindow` 描述连续窗口的起始 ID 或索引投影的全局 ID 表，并标明哪些列有效。已投影的 logits 直接消费，对齐填充列不参与归一化。
-
-- **分块投影。** 如果能按块过滤，在每个块的局部 Top-K 之前执行谓词，再合并各块候选，避免分配完整 logits。
-- **完整窗口。** 某些规则必须同时读取全窗口。只有配置允许、内存预算足够且语义一致时，才选择完整投影路径。
-- **能力缺失。** 两条路径都无法满足时，执行前报错。不能先截断候选再用过滤近似代替。
-
-复用 [`GRPlatform.create_constraint_backend`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/platforms/interface.py#L190-L192) 和已有算子分发机制。`SelectionRequest` 表达前缀、温度、当前步骤、Top-K 与路由。后端可以转换成 `ConstraintMetadata`、设备步号或融合调用，无需复制整份张量。
-
-### 3.4 张量形状与行归属
-
-| 符号或字段 | 来源 | 含义 |
+| 已有 Python 函数 | 输入 → 输出及底层实现 | 在新架构中的位置 |
 | --- | --- | --- |
-| `B`、`I`、`W` | `view.batch_size`、`view.input_width`、`view.output_width` | 请求数、每个请求的输入父节点数、更新后保留的路径数。Prefill 的 `I = 1` |
-| `R`、`K` | `view.num_execution_rows`、`view.candidate_top_k` | 有效执行行数 `R = B × I`。每个父节点选至多 `K` 个候选。图执行的填充行留在适配器内部 |
-| `token_ids`、`logprobs`、`valid_mask` | `SelectionResult` | 三个张量形状均为 `[R, K]`，依次为 int32 全局 token ID、FP32 模型对数概率和布尔有效掩码 |
-| `valid_counts` | `SelectionResult`，可选 | 每个执行行的有效候选数。无效填充不能参与竞争 |
-| 候选 `[r, j]` 的父节点 | `view.row_owner(r)` | 返回请求索引和请求内的局部父索引。`j` 是该父节点下的候选列 |
-| `D`、`N` | 约束表深度和 `output_options.num_return_sequences` | 固定路径长度和请求返回数。重排先看至多 `W` 条完整路径，再截取 `N` 条 |
+| [`rec_constrained_topk`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/rec_constrained_topk.py#L248-L319) | logits、前缀、表数组、温度、步号和 K → 仅 ID 和对数概率。分发给 CUDA、可用的 NPU 实现或 Torch 回退 | 两个张量缺少第 6 项要求的有效位。优先使用绑定的选择接口 |
+| [`beam_search_group`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/onerec_decode.py#L417-L457) | 父分数、候选 ID 与分数、序列、步号、存活条数 → token、父索引、分数、分组前缀和、序列。CUDA 要求存活条数等于宽度，Torch 可缩窄 | 已注册。由 Runner 更新。这里的存活条数与每个父节点的 K 含义不同 |
+| [`beam_search_rec_final_select`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/onerec_decode.py#L265-L284) | 类似的竞争输入加返回宽度 → token、父索引、分数、序列。分发给 CUDA 或 Torch | 已注册。重排需要 W 条时不能提前丢到只剩 N 条 |
+| [`select_unshared_kv`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/onerec_decode.py#L153-L174) | 父映射、KV 列表、块表、分组大小、步号和维度 → Torch 原地更新列表，返回 `None` | 已注册。写入由后端独占 |
+| [`cache_unshared_kv`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cache_unshared_kv.py#L122-L140) | KV 块、当前 K/V、块表、步号 → Torch 返回更新后的两个块 | 存储和同步由后端负责 |
 
-[现有执行视图](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/beam/execution_batch.py#L247-L313)负责解析每一步的宽度。即使默认配置下 `K == W`，也要分别读取。目标评分契约按共享投影窗口归一化，用合法后继限制哪些 token 可以入选。[问题 #1252](https://github.com/vllm-project/vllm-gr/issues/1252) 和 [PR #1253](https://github.com/vllm-project/vllm-gr/pull/1253) 单独处理评分偏差。框架测试可以先用固定的输入对数概率，独立验证 Beam 决策。
+实际 Runner 可以绕过这些封装。[CUDA 无约束选择](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/ops/cuda/unconstrained_topk_mcap.py#L1203-L1308)、[Ascend 分块选择](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/ops/candidate_topk.py#L190-L267)和 [SID 词表映射](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/candidates.py#L146-L169)保留原路径。第 1～7 项只定义**表约束 Beam**。`adjust_logits` 和 `rank_paths` 是模型代码。`initialize`、`advance` 和 KV 写入是后端私有操作。
+
+</details>
+
+### 3.5 Runner 怎样绑定这套函数
+
+加载后调用 `bind_gr_model_state(model, *, native_state, adapter, deployment_key=None)`。先查部署侧受信任的白名单配置，再查模型的 `get_gr_model_state_cls()`，最后才选兼容的默认实现。显式配置有误直接拒绝。单条请求只传数据。vLLM 的[原生采样器组合](https://github.com/vllm-project/vllm/blob/86057816a993ee69884bd171e6dc5def9497b5ac/vllm/v1/worker/gpu/model_states/interface.py#L263-L275)独立绑定。配对检查 `compute_sample_logits` 和原生采样器，确保自行投影的采样器收到正确输入。只有验证输出头等价后才能绕过模型的 `compute_logits`。
+
+复用 [`GRPlatform.create_constraint_backend`](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/interface.py#L190-L193)。适配器只选一种输入，按执行顺序排列的隐藏状态加已验证输出头，或已有 logits 加真实列掩码和 ID 映射。`ctx.request` 提供前缀、温度、选择步号、K 和路由。K 和 W 分别从[执行视图](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/beam/execution_batch.py#L247-L313)读取。`view.row_owner(r)` 给出该行所属请求和请求内父索引，图执行的填充行留在后端。
+
+固定能力在加载时检查。请求准入时，逐阶段检查表版本、精度、宽度、输入布局、过滤、可选重排和返回数。缺失能力时，在任何更新前拒绝受影响的请求，例如 `backend=ascend stage=terminal missing=pre_top_k_filter`。采样器不能在执行时临时引入未声明的依赖。
 
 ## 四、请求附加参数如何只传一次
 
 **Ranking 的传输路径。** 将现有 PR 的 `extra_args["gr_params"]` 转成同一套有类型的请求数据。校验一个合法 UID、`0 < C <= 原始长度`、完整历史对以及后端上限。旧入口若在 `additional_information` 也提供一份，规范化时核对一致性，冲突就拒绝。内部只保留一份规范记录。Ranking 不创建 Beam 会话，也不发 `session_init`。
 
 本次调度按当前请求顺序构造一次 `RankingBatch`。原始偏移记为 `q`，请求 `i` 的候选行是 `[q[i+1]-C_i, q[i+1])`。把这个批次保留在 `ctx.inputs` 里直到结果消费结束。模型独立计算折叠后的注意力偏移。两种偏移不能混用。合并前向参数时只允许声明过的键，与原生参数冲突、代次过期、缺失记录或形状不合法都应在启动相关计算前拒绝。性能探测和预热显式使用模拟输入，不发布用户结果。
+
+<details>
+<summary>展开查看 Beam 请求字段、版本兼容和生命周期</summary>
 
 **下面的流程图展示 Beam 请求如何传输。**
 
@@ -418,6 +392,8 @@ for chunk in split_batch(aligned):
 
 Worker 用会话 ID 和 `owner_generation` 区分同名会话的不同代次，再按逻辑请求定位参数。Decode 使用 `row_owner` 或 `expand_per_request` 将请求映射到当前物理行。改变宽度不会改变参数归属。调度器无需解释模型自己的字段，用户 KV 引用也保留原有生命周期。
 
+</details>
+
 ## 五、阶段判断与结果交付
 
 **谁告诉模型当前是第几步？** [EngineCore 里的 GR 调度器](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/core/sched/gr_scheduler.py#L406-L424)根据[原生进度与前序设备状态](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/core/sched/beam_async_scheduler.py#L802-L840)[生成阶段元数据](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/core/sched/beam_async_scheduler.py#L886-L905)。Worker 从 `SchedulerOutput.gr_stage_metadata[session_id]` 取得只读视图，前向输入准备和 Sampler 使用同一份信息。下面四个字段已经在 [GRStageMetadata](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/v1/beam/dispatch.py#L142-L173) 中。
@@ -443,8 +419,12 @@ class TwoStepSampler(BeamSampler):
         logits = project_once(ctx)  # Reuse logits or project hidden states once.
         if m.kind == "decode" and m.decode_step == 0:
             logits = adjust_logits(logits, ctx.options)
-        predicate = ctx.options.filter_spec if m.decode_step == 1 else None
-        rows = select_from_logits(ctx, logits, before_top_k=predicate)
+        scaled = apply_temperature(logits, ctx.request.temperatures)
+        scores = window_log_softmax(scaled)
+        legal = apply_constraint(ctx, scores)
+        if m.decode_step == 1:
+            legal = filter_candidates(legal, ctx.options.filter_spec)
+        rows = topk_candidates(legal, ctx.request.top_k)
         return beam_decision(ctx, rows)
 ```
 
@@ -462,7 +442,7 @@ class StageAwareModel(Qwen3ForCausalLM):
         return self.extra_layer(h) if stage_index == 2 else h
 ```
 
-这是两个独立示例。**要改前向内部计算**，模型的 `forward` 需要接收额外参数，并在内部判断，例如 `if stage_index == 2`。**要改前向后的候选选择**，就在 `custom_sampler` 中绑定 `TwoStepSampler`。第一次 Decode 调用模型自己的 `adjust_logits`，用调整后的 logits 做归一化。第二次 Decode 仅改变候选资格。`select_from_logits` 保留 token 映射，按请求只做一次温度处理。这里假设后端支持完整投影窗口。其他模型的前向参数不受影响。
+两种改动可独立使用。要多跑一层，`prepare_inputs` 传 `stage_index`，模型在 `forward` 内判断。要改选择规则，`custom_sampler` 返回 `TwoStepSampler()`。第一次 Decode 用模型自己的 `adjust_logits` 改 logits，保留 ID 映射和真实列，再做温度处理与归一化。第二次 Decode 只改候选资格。该采样器需要完整窗口，其他模型的前向参数不变。
 
 Eager 或仅前向图之外的后处理可以直接判断主机元数据。捕图时 Python 分支已经确定。若相同形状下执行的算子不同，需要分图。若只有参数值变化，可以在回放前更新地址稳定的设备张量。保留兼容的分步执行路径，强制要求图执行时不支持就提前拒绝。[Ascend 当前的步号张量](https://github.com/vllm-project/vllm-gr/blob/4347073e5e079c746a2e5fa72b033c4edef35497/vllm_gr/platforms/npu/acl_graph.py#L645-L669)展示了只更新数据的做法。
 
@@ -533,7 +513,10 @@ sequenceDiagram
     O-->>S: 本次调度返回一份 GRWorkerResult
 ```
 
-### 5.2 Runner 侧的公共函数
+<details>
+<summary>展开查看 Runner 如何提交、去重和处理失败</summary>
+
+### 5.2 Runner 内部如何消费决策
 
 下面的函数放在现有的待采样输出处理路径内。`adapter` 只服务这次调度，`pending` 是 Runner 已有的执行记录，`local` 是后端更新后的私有结果。模型拿不到这三个对象。
 
@@ -604,9 +587,11 @@ stateDiagram-v2
 - **可能已经写入后失败。** 将受影响的会话标为失效，排空依赖它的操作，走已有的失败或拒绝路径。即使错误出在末步重排，也不能对同一份状态重试或返回部分结果。
 - **旧回调迟到。** 检查代次和调度身份。旧回调不得释放新会话已复用的槽位。
 
+</details>
+
 ## 六、验证候选打分、重复父节点和末步重排
 
-**两类任务共用一个 CPU 示例。** 用 Python 3.10 及以上运行 `python gr_model_state.py`，文件见[配套示例](gr_model_state.py)。覆盖末步和非末步 Prefill、两次 Decode、先过滤再 Top-K 和末步原始分数保留。Ranking 先接收 A 再接收 B，执行时先 B 后 A。B 有一个候选，A 有三个且 ID 重复。原始偏移为 `[0, 3, 10]`，检查区间 `[2, 3)` 和 `[7, 10)`，B 返回 `[.5]`，A 返回 `[.2, .9, .2]`。迟到的 A 第一代清理不能删除第二代。下面的独立算例继续检查 Beam 父节点。
+**两类任务共用一个 CPU 示例。** 用 Python 3.10 及以上运行 `python gr_model_state.py`，文件见[配套示例](gr_model_state.py)。示例先检查第三节的投影次数、掩码、温度、同分、填充和空行，再覆盖末步和非末步 Prefill、两次 Decode、先过滤再 Top-K 和末步原始分数保留。Ranking 先接收 A 再接收 B，执行时先 B 后 A。B 有一个候选，A 有三个且 ID 重复。原始偏移为 `[0, 3, 10]`，检查区间 `[2, 3)` 和 `[7, 10)`，B 返回 `[.5]`，A 返回 `[.2, .9, .2]`。迟到的 A 第一代清理不能删除第二代。下面的独立算例继续检查 Beam 父节点。
 
 假设 A、B 两个请求各生成三个 token，`D = 3`。每个父节点取 `K = 3` 个候选，每个请求保留 `W = 2` 条路径，最终只返回 `N = 1` 条。
 
@@ -627,6 +612,9 @@ stateDiagram-v2
                               └─ 3  B / Y   [5, 11]
   3            B / 1             淘汰
 ```
+
+<details>
+<summary>展开运行两个请求的 Beam 父节点检查</summary>
 
 ### 6.1 用标准 Python 检查决策
 
@@ -662,6 +650,8 @@ def check_batch(requests):
 
 assert check_batch(["A", "B"]) == check_batch(["B", "A"])
 ```
+
+</details>
 
 ### 6.2 怎样判断结果正确
 
@@ -738,7 +728,7 @@ T5 需要单独设计调度策略。普通生成继续走原生路径，只有�
 
 | 任务 | 交付内容 | 最小验收 |
 | --- | --- | --- |
-| T1 · 公共框架 | 默认 `GRModelState`、公共算子、采样器、打分输出、视图和决策、请求附加参数、文档和测试 | 不安装设备 SDK 也能导入。两个 CPU 测试替身绑定同一模型类。隐藏状态路径投影一次，已有 logits 的路径不再投影 |
+| T1 · 公共框架 | 默认 `GRModelState`、第三节的十个函数和算例、采样器、打分输出、视图和决策、请求附加参数、文档和测试 | 不安装设备 SDK 也能导入。两个 CPU 测试替身绑定同一模型类。隐藏状态路径投影一次，已有 logits 的路径不再投影 |
 | T2 · CUDA V2 | 让现有 Runner 使用公共采样与打分路径 | 覆盖固定和动态宽度、流式投影、前缀缓存命中、多个 Trie、模型重载、表替换和最终打包 |
 | T3 · 原生 Ascend | 同一模型类适配完整与紧凑投影、标准与 xLLM 更新、打分路径 | 覆盖相同局部父索引、重复父节点、宽度变化、后缀 KV 缓冲区归属和异步输出释放 |
 | T4 · 整步图 | CUDA Graph 和 ACL Graph 支持整步 Decode | 按“仅前向、整步、仅前向”连续运行三个同形状调度。应有三次更新、三份回执和两次外层 `sampler(ctx)` 调用 |

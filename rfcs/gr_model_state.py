@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """RFC #1274. Run with Python 3.10+ to trace Beam and dense ranking on CPU.
 
-This example uses Python tuples for device rows. It exercises the proposed
-interfaces without importing vLLM, compiling kernels or updating a KV cache.
+This scalar reference uses tuples and Python floats for one parent row at a
+time. It assumes finite real logits and a pre-resolved list of successors.
+It does not import vLLM, run device kernels or write KV storage.
 """
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import exp, inf, isclose, isfinite, log
 from types import SimpleNamespace
 from typing import Callable, NamedTuple
 
@@ -60,9 +62,86 @@ class GRModelState:
         raise NotImplementedError("ranking requires a result handler")
 
 
+class Window(NamedTuple):
+    ids: tuple
+    values: tuple
+    real: tuple
+
+
+class Eligible(NamedTuple):
+    window: Window
+    columns: tuple  # Ordered by table offset, restricted to real columns.
+
+
+class SelectionResult(NamedTuple):
+    token_ids: tuple
+    logprobs: tuple
+    valid_mask: tuple
+    valid_counts: int
+
+
+def project_once(ctx):
+    """One row. Either reuse its window or call the bound projection."""
+    if isinstance(ctx.source, Window):
+        return ctx.source
+    return ctx.head(ctx.source)
+
+
+def apply_temperature(window, temperatures):
+    # The one-row fixture uses a single temperature.
+    t, = temperatures
+    if not isfinite(t) or t < 0:
+        raise ValueError("expected a finite, nonnegative temperature")
+    return window._replace(values=tuple(
+        x / (t or 1.0) if real else -inf
+        for x, real in zip(window.values, window.real, strict=True)
+    ))
+
+
+def window_log_softmax(scaled):
+    peak = max(x for x, real in zip(scaled.values, scaled.real) if real)
+    total = sum(exp(x - peak) for x, real in zip(scaled.values, scaled.real) if real)
+    return scaled._replace(values=tuple(
+        (x - peak) - log(total) if real else -inf
+        for x, real in zip(scaled.values, scaled.real)
+    ))
+
+
+def apply_constraint(ctx, scores):
+    # For this fixture the table lookup for (root, step, prefix) is supplied.
+    columns = {token: i for i, token in enumerate(scores.ids) if scores.real[i]}
+    return Eligible(scores, tuple(columns[t] for t in ctx.request.successors))
+
+
+def filter_candidates(eligible, spec):
+    blocked = spec or ()
+    return Eligible(eligible.window, tuple(
+        i for i in eligible.columns if eligible.window.ids[i] not in blocked
+    ))
+
+
+def topk_candidates(eligible, k):
+    if k < 1:
+        raise ValueError("expected positive K")
+    w = eligible.window
+    order = sorted(eligible.columns, key=lambda i: -w.values[i])[:k]
+    count = len(order)
+    return SelectionResult(
+        tuple(w.ids[i] for i in order) + (0,) * (k - count),
+        tuple(w.values[i] for i in order) + (-inf,) * (k - count),
+        (True,) * count + (False,) * (k - count),
+        count,
+    )
+
+
 def constrained_topk(ctx, *, before_top_k=None):
-    """Illustrate a public function backed by a bound device implementation."""
-    return ctx.selector(ctx.source, ctx.top_k, before_top_k=before_top_k)
+    window = project_once(ctx)
+    scaled = apply_temperature(window, ctx.request.temperatures)
+    scores = window_log_softmax(scaled)
+    legal = apply_constraint(ctx, scores)
+    if before_top_k is not None:
+        legal = filter_candidates(legal, before_top_k)
+    return topk_candidates(legal, ctx.request.top_k)
 
 
 def beam_decision(ctx, candidates, *, rerank=None):
@@ -147,15 +226,60 @@ class HSTUState(GRModelState):
         return collect_scores(ctx, model_output)
 
 
-def check_beam():
-    # A CPU selector over one pre-scored, descending row with global token IDs.
-    def select(row, k, *, before_top_k):
-        blocked = before_top_k or ()
-        return tuple(token for token in row if token not in blocked)[:k]
+def example_context(stage):
+    # The large padding value would dominate a softmax over physical columns.
+    return SimpleNamespace(
+        metadata=stage,
+        source=Window(
+            (7, 8, 9, 10, 11, 0),
+            tuple(map(log, (0.40, 0.25, 0.15, 0.12, 0.08))) + (1000.0,),
+            (True,) * 5 + (False,),
+        ),
+        request=SimpleNamespace(temperatures=(1.0,), successors=(7, 8, 9, 10), top_k=3),
+        options=SimpleNamespace(filter_spec={8}, prior={(5, 11, 12): 20}),
+    )
 
+
+def check_selection():
+    ctx = example_context(Stage("decode", 2, 1, True))
+    projected = ctx.source
+    calls = []
+
+    def head(hidden):
+        calls.append(hidden)
+        return projected
+
+    ctx.head = head
+    default = BeamSampler()(ctx).candidates
+    assert calls == [] and default.valid_counts == 3
+    assert default.token_ids == (7, 8, 9) and all(default.valid_mask)
+    ctx.source = (0.0, 1.0)
+    result = constrained_topk(ctx, before_top_k={8})
+    assert calls == [ctx.source]
+    assert result.token_ids == (7, 9, 10) and result.valid_counts == 3
+    for x, p in zip(result.logprobs, (0.40, 0.15, 0.12), strict=True):
+        assert isclose(x, log(p), abs_tol=1e-12)
+    assert default.logprobs[0] == result.logprobs[0]
+    ctx.source = projected
+    ctx.request.temperatures = (0.0,)
+    assert constrained_topk(ctx) == default
+    ctx.request.temperatures = (2.0,)
+    total = sum(p ** 0.5 for p in (0.40, 0.25, 0.15, 0.12, 0.08))
+    assert isclose(constrained_topk(ctx).logprobs[0], log(0.40 ** 0.5 / total))
+    ctx.request.successors = (10,)
+    sparse = constrained_topk(ctx)
+    assert sparse.valid_mask == (True, False, False) and sparse.valid_counts == 1
+    empty = constrained_topk(ctx, before_top_k={10})
+    assert not any(empty.valid_mask) and empty.valid_counts == 0
+    ctx.source = projected._replace(values=(1.0,) * 6)
+    ctx.request.successors = (10, 7, 9, 8)
+    assert constrained_topk(ctx).token_ids == (10, 7, 9)
+    print("Selection", result)
+
+
+def check_beam():
     state = CatalogState()
     sampler = state.custom_sampler(BeamSampler())
-    options = SimpleNamespace(filter_spec={8}, prior={(5, 11, 12): 20})
     stages = (
         Stage("prefill", 0, None, False),
         Stage("decode", 1, 0, False),
@@ -164,19 +288,17 @@ def check_beam():
     )
     stage_state = StageAwareState()
     for m in stages:
-        ctx = SimpleNamespace(
-            metadata=m, selector=select, source=(7, 8, 9, 10), top_k=3, options=options
-        )
+        ctx = example_context(m)
         assert stage_state.prepare_inputs(ctx)["stage_index"] == m.stage_index
         decision = sampler(ctx)
         assert decision.action == (Action.INITIALIZE if m.stage_index == 0 else Action.ADVANCE)
-        assert decision.candidates == ((7, 9, 10) if m.is_last_stage else (7, 8, 9))
+        assert decision.candidates.token_ids == ((7, 9, 10) if m.is_last_stage else (7, 8, 9))
         assert (decision.rerank is not None) == m.is_last_stage
-        print(m, decision.action.name, decision.candidates)
+        print(m, decision.action.name, decision.candidates.token_ids)
 
     paths = (((5, 10, 12), -100), ((5, 11, 12), -110))
     keys = [0, 0]
-    rank_paths(paths, options, out=keys)
+    decision.rerank(paths, ctx.options, out=keys)
     assert keys == [-100, -90] and paths[1][1] == -110
 
 
@@ -207,5 +329,6 @@ def check_ranking():
 
 
 if __name__ == "__main__":
+    check_selection()
     check_beam()
     check_ranking()
