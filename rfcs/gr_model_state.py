@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""RFC #1274 的独立示例。先读 GRModelState.sample_step，再看 CatalogState 覆盖的两个方法。"""
+"""RFC #1274. Run with Python 3.10+ to trace Beam and dense ranking on CPU.
 
+This example uses Python tuples for device rows. It exercises the proposed
+interfaces without importing vLLM, compiling kernels or updating a KV cache.
+"""
+
+from dataclasses import dataclass
 from enum import Enum, auto
+from types import SimpleNamespace
 from typing import Callable, NamedTuple
-
-
-class Requirements(NamedTuple):
-    """按需声明末步过滤、完整投影、历史读取和捕图能力。"""
-
-    terminal_pre_top_k: bool = False
-    needs_full_window: bool = False
-    needs_history: bool = False
-    graph_candidate: bool = False
 
 
 class Action(Enum):
@@ -21,55 +18,194 @@ class Action(Enum):
 
 
 class BeamDecision(NamedTuple):
-    """一次选择的结果。rerank 是可选的末步排序函数。"""
-
     action: Action
     candidates: object
     rerank: Callable | None = None
 
 
+class RankingOutput(NamedTuple):
+    keys: tuple
+    candidate_ids: tuple
+    scores: tuple
+    finished: bool = True
+
+
+@dataclass(frozen=True)
+class Stage:
+    kind: str
+    stage_index: int
+    decode_step: int | None
+    is_last_stage: bool
+
+
 class GRModelState:
-    # 能力声明。默认使用普通候选选择，不要求额外能力。
-    requirements = Requirements()
-    score_candidates = None  # 默认按模型原始累计分数排序。
+    def __init__(self):
+        self.requests = {}
 
-    def sample_step(self, ctx) -> BeamDecision:
-        """每步的入口。选一次候选，返回本步要做的动作。"""
-        candidates = self.select_candidates(ctx)
+    def add_request(self, key, options):
+        if key in self.requests:
+            raise ValueError("request already active")
+        self.requests[key] = options
 
-        # 第一个 token 用于初始化，后续 token 用于推进已有路径。
-        if ctx.metadata.kind == "prefill":
-            action = Action.INITIALIZE
-        else:
-            action = Action.ADVANCE
+    def remove_request(self, key):
+        self.requests.pop(key, None)
 
-        # 只有末步才交出重排函数。此时还没有完整路径，不能提前调用。
-        # 只生成一个 token 时，初始化和末步可以是同一步。
-        rerank = self.score_candidates if ctx.metadata.is_last_stage else None
-        return BeamDecision(action, candidates, rerank)
+    def prepare_inputs(self, ctx):
+        return {}
 
-    def select_candidates(self, ctx):
-        """为每个父节点选择候选，返回 token ID、原始对数概率和有效标记。"""
-        return ctx.select()
+    def custom_sampler(self, default):
+        return default
+
+    def process_output(self, ctx, model_output):
+        raise NotImplementedError("ranking requires a result handler")
+
+
+def constrained_topk(ctx, *, before_top_k=None):
+    """Illustrate a public function backed by a bound device implementation."""
+    return ctx.selector(ctx.source, ctx.top_k, before_top_k=before_top_k)
+
+
+def beam_decision(ctx, candidates, *, rerank=None):
+    m = ctx.metadata
+    action = Action.INITIALIZE if m.kind == "prefill" else Action.ADVANCE
+    return BeamDecision(action, candidates, rerank if m.is_last_stage else None)
+
+
+class BeamSampler:
+    requirements = frozenset()
+
+    def __call__(self, ctx):
+        return beam_decision(ctx, constrained_topk(ctx))
+
+
+def rank_paths(completed, options, *, out):
+    """The CPU fixture stores one prompt's completed paths in reference order."""
+    for i, (path, score) in enumerate(completed):
+        out[i] = score + options.prior.get(path, 0)
+
+
+class CatalogSampler(BeamSampler):
+    requirements = frozenset({"terminal_pre_top_k", "terminal_rerank"})
+
+    def __call__(self, ctx):
+        predicate = ctx.options.filter_spec if ctx.metadata.is_last_stage else None
+        rows = constrained_topk(ctx, before_top_k=predicate)
+        return beam_decision(ctx, rows, rerank=rank_paths)
 
 
 class CatalogState(GRModelState):
-    # 示例要求在末步取 Top-K 之前过滤。这里只声明需求。
-    requirements = Requirements(terminal_pre_top_k=True)
+    def custom_sampler(self, default):
+        return CatalogSampler()
 
-    def select_candidates(self, ctx):
-        """前几步沿用默认选择，末步先过滤再取 Top-K。"""
-        if not ctx.metadata.is_last_stage:
-            return super().select_candidates(ctx)
 
-        # 例如从 [7, 8, 9, 10] 取前三个，排除 8 后应得到 [7, 9, 10]。
-        return ctx.select(before_top_k=ctx.options.filter_spec)
+class StageAwareState(GRModelState):
+    def prepare_inputs(self, ctx):
+        return {"stage_index": ctx.metadata.stage_index}
 
-    def score_candidates(self, completed, options, *, out) -> None:
-        """只对末步保留的完整路径重排，把排序键写入 out。"""
-        # 示例按完整路径查加分。同一个末尾 token 可以属于不同路径。
-        bonus = options.prior_for(completed.token_ids, completed.valid_mask)
 
-        # 先复制再加分。原分 -1.10 加 0.20 后用 -0.90 排序，仍返回 -1.10。
-        out.copy_(completed.cumulative_logprob)
-        out.add_(bonus)
+class RankingBatch(NamedTuple):
+    uids: tuple
+    candidate_num: tuple
+    candidate_ranges: tuple
+
+
+def build_ranking_batch(ctx, requests):
+    """Use original packed prompt offsets, never folded attention offsets."""
+    if not ctx.keys or len(set(ctx.keys)) != len(ctx.keys):
+        raise ValueError("expected distinct request identities")
+    if len(ctx.offsets) != len(ctx.keys) + 1 or ctx.offsets[0] != 0:
+        raise ValueError("bad request offsets")
+    if ctx.offsets[-1] != len(ctx.input_ids):
+        raise ValueError("incomplete prompt batch")
+    users, counts, ranges = [], [], []
+    for i, key in enumerate(ctx.keys):
+        start, end = ctx.offsets[i : i + 2]
+        uid, count = requests[key]
+        if not 0 < count <= end - start or (end - start - count) % 2:
+            raise ValueError("invalid candidate count or unpaired history")
+        users.append(uid)
+        counts.append(count)
+        ranges.append((end - count, end))
+    return RankingBatch(tuple(users), tuple(counts), tuple(ranges))
+
+
+def collect_scores(ctx, model_output):
+    """One scalar per raw row in this fixture, with padding already removed."""
+    if len(model_output) != len(ctx.input_ids):
+        raise ValueError("one score row per input position required")
+    ranges = ctx.inputs["ranking_batch"].candidate_ranges
+    ids = tuple(ctx.input_ids[s:e] for s, e in ranges)
+    scores = tuple(model_output[s:e] for s, e in ranges)
+    return RankingOutput(ctx.keys, ids, scores)
+
+
+class HSTUState(GRModelState):
+    def prepare_inputs(self, ctx):
+        return {"ranking_batch": build_ranking_batch(ctx, self.requests)}
+
+    def process_output(self, ctx, model_output):
+        return collect_scores(ctx, model_output)
+
+
+def check_beam():
+    # A CPU selector over one pre-scored, descending row with global token IDs.
+    def select(row, k, *, before_top_k):
+        blocked = before_top_k or ()
+        return tuple(token for token in row if token not in blocked)[:k]
+
+    state = CatalogState()
+    sampler = state.custom_sampler(BeamSampler())
+    options = SimpleNamespace(filter_spec={8}, prior={(5, 11, 12): 20})
+    stages = (
+        Stage("prefill", 0, None, False),
+        Stage("decode", 1, 0, False),
+        Stage("decode", 2, 1, True),
+        Stage("prefill", 0, None, True),
+    )
+    stage_state = StageAwareState()
+    for m in stages:
+        ctx = SimpleNamespace(
+            metadata=m, selector=select, source=(7, 8, 9, 10), top_k=3, options=options
+        )
+        assert stage_state.prepare_inputs(ctx)["stage_index"] == m.stage_index
+        decision = sampler(ctx)
+        assert decision.action == (Action.INITIALIZE if m.stage_index == 0 else Action.ADVANCE)
+        assert decision.candidates == ((7, 9, 10) if m.is_last_stage else (7, 8, 9))
+        assert (decision.rerank is not None) == m.is_last_stage
+        print(m, decision.action.name, decision.candidates)
+
+    paths = (((5, 10, 12), -100), ((5, 11, 12), -110))
+    keys = [0, 0]
+    rank_paths(paths, options, out=keys)
+    assert keys == [-100, -90] and paths[1][1] == -110
+
+
+def check_ranking():
+    state = HSTUState()
+    a, b = ("A", 1), ("B", 1)
+    state.add_request(a, (42, 3))
+    state.add_request(b, (73, 1))
+    # B runs first. Its single candidate is 90. A contains a repeated ID.
+    ctx = SimpleNamespace(
+        keys=(b, a), offsets=(0, 3, 10),
+        input_ids=(3, 101, 90, 1, 101, 2, 102, 70, 80, 70),
+    )
+    ctx.inputs = state.prepare_inputs(ctx)
+    assert ctx.inputs["ranking_batch"].candidate_ranges == ((2, 3), (7, 10))
+    result = state.process_output(ctx, (0, 0, 0.5, 0, 0, 0, 0, 0.2, 0.9, 0.2))
+    assert result.keys == (b, a) and result.finished
+    assert result.candidate_ids == ((90,), (70, 80, 70))
+    assert result.scores == ((0.5,), (0.2, 0.9, 0.2))
+    print(result)
+    state.remove_request(a)
+    state.add_request(("A", 2), (42, 2))
+    state.remove_request(a)
+    assert ("A", 2) in state.requests
+    state.remove_request(("A", 2))
+    state.remove_request(b)
+    assert not state.requests
+
+
+if __name__ == "__main__":
+    check_beam()
+    check_ranking()
