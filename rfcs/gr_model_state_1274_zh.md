@@ -4,14 +4,14 @@
 
 > **设计状态**
 >
-> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第 2.1 节使用已有的离线 API，需要已配置的模型和约束表。第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
+> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
 
 **每次 Beam 调度需要选取候选时，Runner 都通过 `sample_step(ctx)` 调用模型的推荐规则。** 模型在这里选择候选，决定初始化还是推进 Beam，并在需要时提供最终排序函数。后端负责把决策写入设备状态。使用默认约束表搜索的模型不需要额外定义类。
 
 | 我想了解 | 阅读顺序 |
 | --- | --- |
-| 我要接入新模型，应该调用哪个接口 | [第二节 · 新模型接入指南](#二新模型接入指南) |
-| 一个模型怎样在两种硬件上共用推荐规则 | 第一节、第二节的调用时序图 |
+| State 新增了哪些方法，各自做什么 | [第二节 · GRModelState 的三个接口](#二grmodelstate-的三个接口) |
+| 一个模型怎样在两种硬件上共用推荐规则 | 第一节、第五节的调用时序图 |
 | 怎样声明能力、选择投影路径、传递请求参数 | 第三、四节 |
 | 谁更新 Beam 和 KV，失败后怎样清理 | 第五节 |
 | 如何验证父节点、请求隔离和排序结果 | 第六节 |
@@ -68,298 +68,57 @@ flowchart TB
 
 模型专属的设备算子可由接入方提供，也可以由相应后端的维护者协助实现。框架只验证各后端已声明支持的组合。其他硬件的迁移、具体模型接入和业务精度评测都不属于这五项任务。
 
-## 二、新模型接入指南
+## 二、GRModelState 的三个接口
 
-假设你要接入一个推荐模型 `CatalogModel`。输入是一条用户历史，输出是按相关性排列的商品 SID。一个 SID 由三个 token 组成。先用默认规则跑通推理，再按需要选择扩展点。
-
-**应用调用 `llm.beam_search()`，模型作者按需覆盖方法，Worker 在合适的时机调用这些方法。** 即使同一模型要跑在 CUDA 和原生 Ascend 上，应用也只提交一次请求，无需手动构造 `SamplingContext` 或操作 KV。
-
-| 我想做什么 | 需要写什么 | 什么时候生效 |
-| --- | --- | --- |
-| 新检查点沿用现有搜索规则 | 调用 `GRLLM.beam_search(prompts, params, trie_ids=...)` | 提交请求时。见 2.1 |
-| 给模型指定自己的推荐规则 | 在模型上实现 `get_gr_model_state_cls()`，返回一个 `GRModelState` 子类 | Worker 加载模型时。见 2.2 |
-| 两个请求用同一规则，但加分对象不同 | 调用时传 `prompt_options`，规则从 `options` 读取 | 请求进入引擎时绑定。见 2.3 |
-| 只改变完整结果的顺序 | 覆盖 `score_candidates(completed, options, *, out)` | 末步保留完整路径后、截取返回条数前。见 2.3 |
-| 改变哪些 token 有资格进入候选集 | 声明 `requirements`，覆盖 `select_candidates(ctx)`，调用 `ctx.select(...)` | 相应阶段的 Top-K 之前。见 2.4 |
-| 根据阶段决定是否启用某条规则 | 覆盖 `sample_step(ctx)`，返回一次 `BeamDecision` | 每个需要选候选的阶段。见 2.5 |
-
-### 2.1 先用现有接口跑通默认搜索
-
-**这一步使用已有 API。** 先确认 vLLM 能加载主干模型，目标后端支持它的注意力、缓存布局和精度。新主干若还不能加载，需要先完成 vLLM 的模型注册。GR 的采样接口从前向之后开始工作。
-
-下面沿用[仓库的双 Trie 示例](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/docs/configuration/constraint_tables.md#L102-L127)。假设 `model_path` 指向已支持的检查点，`table.yaml` 已配置用该模型分词器编译的两棵约束树，搜索宽度为 128。这里的边界标记只适用于使用这套格式的模型。
-
-```python
-from vllm_gr import GRLLM
-from vllm_gr.sampling_params import BeamSearchParams
-
-prompts = [{"prompt": "推荐一段视频"}, {"prompt": "推荐一段视频"}]
-params = BeamSearchParams(
-    beam_width=128,
-    max_tokens=5,  # 起始标记 + 3 个 SID token + 结束标记
-    begin_token="<|sid_begin|>",
-    end_token="<|sid_end|>",
-    ignore_eos=True,
-)
-
-with GRLLM(model=model_path, config="table.yaml") as llm:
-    outputs = llm.beam_search(prompts, params, trie_ids=[0, 1])
-    for i, output in enumerate(outputs):
-        if output.sequences:
-            best = output.sequences[0]
-            print(i, best.text, best.cum_logprob)
-```
-
-- `GRLLM(...)` 加载模型和引擎配置。`BeamSearchParams(...)` 指定本次搜索的宽度、长度和边界。
-- [`beam_search(...)`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/entrypoints/llm.py#L144-L215) 提交整个批次。`trie_ids=[0, 1]` 让第一条输入用树 0、第二条用树 1。只换约束树时，这个参数就够了。
-- [默认输出](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/entrypoints/beam_search/output_processor.py#L230-L263)按输入顺序返回。`outputs[0].sequences[0]` 是第一条请求的首个结果，`text` 是文本，`cum_logprob` 是模型给这条路径的累计对数概率。
-
-**如果默认顺序已经符合要求，模型侧的接入到这里就结束了。** 后面的 `GRModelState` 和 `prompt_options` 是 RFC 拟新增的接口，不能直接传给上述基线版本。示例省略提案类型的导入。
-
-### 2.2 让 Worker 找到模型的自定义规则
-
-假设默认搜索已经能找出正确的商品，但你希望某个请求优先返回其中一件商品。应用仍调用 `beam_search`。在模型包里增加下面两个定义。
-
-```python
-class CatalogModelState(GRModelState):
-    pass  # 先继承默认搜索，下一节只替换这个类的实现。
-
-class CatalogModel(ExistingBackbone):
-    def get_gr_model_state_cls(self) -> type[GRModelState]:
-        return CatalogModelState
-```
-
-把 `get_gr_model_state_cls` 写在 **vLLM 实际加载的模型类** 上。这里的 `ExistingBackbone` 代表该模型原有的主干实现。单独在调用脚本里定义一个同名类不会改变已加载的模型。
-
-Worker 加载模型时调用这个方法，得到的是**类** `CatalogModelState`。每个 Worker 各自创建实例，并把它接到本地采样入口。这里不写 `CatalogModelState()`，也无需在模型中手动创建 GPU 或 NPU Runner。如果无法修改主干类，也可以按第三节通过受信任的部署配置选择已有规则。
-
-下图以三层约束表为例。应用只调用一次 `beam_search`，框架在每个阶段自动调用相应方法。
-
-```mermaid
-sequenceDiagram
-    participant App as 应用
-    participant W as Worker
-    participant M as 模型类
-    participant R as 推荐规则实例
-    participant A as 设备适配器
-    W->>M: 加载时调用 get_gr_model_state_cls()
-    M-->>W: 返回 CatalogModelState 类
-    W->>R: 创建本地实例
-    App->>W: 通过引擎提交一次 beam_search
-    loop Prefill、第一次 Decode、末次 Decode
-        W->>R: sample_step(ctx)
-        R->>R: select_candidates(ctx)
-        R->>A: ctx.select(...) 选择候选
-        A-->>R: SelectionResult
-        R-->>W: BeamDecision
-        W->>A: 初始化或推进 Beam 一次
-    end
-    opt 模型提供了末步重排函数
-        A->>R: score_candidates(completed, options, out=keys)
-        R-->>A: 将排序键写入 keys
-    end
-    A-->>W: 按最终顺序截取并打包
-    W-->>App: 通过引擎返回有序结果
-```
-
-### 2.3 已经选出了想要的商品，怎样把它排到前面
-
-假设 A、B 两个请求都保留了路径 X 和 Y。模型给 X 的分数是 −1.00，给 Y 的分数是 −1.10。现在只给请求 A 的 Y 加 0.20。我们希望 A 的第一名变成 Y，B 仍然返回 X。
-
-**第一步，在调用侧传数据。** 下面用 `RankHint` 表示这个示例模型约定的参数格式。`prompt_options` 和 `prompts` 一一对应。这里两条输入用同一棵约束树，排除换树带来的影响。
-
-```python
-from dataclasses import dataclass
-
-@dataclass(frozen=True)
-class RankHint:
-    path: tuple[int, int, int]
-    bonus: float
-
-# 在 2.1 的 with 代码块内，用这次调用替换默认调用。
-outputs = llm.beam_search(
-    prompts,
-    params,
-    trie_ids=[0, 0],
-    prompt_options=[RankHint(path=(5, 11, 12), bonus=0.20), None],
-)
-```
-
-**第二步，在模型侧写排序方法。** 用下面的实现替换 2.2 中空的 `CatalogModelState`。模型上的 `get_gr_model_state_cls` 保持原样。
-
-为便于看清计算过程，这里把第四节的参数映射具体化。示例假设已为 `RankHint` 定义校验和设备转换。Worker 按请求顺序准备 `options.path`，形状为 `[B, 3]`，以及 `options.bonus`，形状为 `[B]`。未提供参数的行使用零加分和占位路径。`RankHint` 和这两个字段只属于示例，框架不会自动把任意 Python 对象转换成设备张量。
-
-```python
-import torch
-
-class CatalogModelState(GRModelState):
-    def score_candidates(self, completed, options, *, out) -> None:
-        # 每条完整路径与同一请求指定的三个 token 逐一比较。
-        matches = (completed.token_ids == options.path[:, None, :]).all(dim=-1)
-        matches = matches & completed.valid_mask
-        bonus = matches * options.bonus[:, None]
-        torch.add(completed.cumulative_logprob, bonus, out=out)
-```
-
-`completed.token_ids` 的形状为 `[B, W, 3]`，每个请求最多有 `W` 条完整路径。后端提供 `[B, W]` 的 `out` 缓冲区。你只需写入排序键，函数返回 `None`。后端负责排除无效路径、稳定排序和截取前 N 条。
-
-| 请求 | 传入的加分规则 | 排序结果 | 第一名的 `cum_logprob` |
-| --- | --- | --- | --- |
-| A | 路径 Y 加 0.20 | Y 的排序键变为 −0.90，排在 X 前面 | −1.10 |
-| B | 无 | X 仍在 Y 前面 | −1.00 |
-
-只要 Y 已在保留集合中，这个方法就足够了。若 Y 在更早的阶段已经被淘汰，末步排序无法把它找回来。第六节有一段独立的 Python 算例，可以直接检查这两个结果。
-
-### 2.4 不允许某个 token 入选，应该在哪里过滤
-
-假设某个父节点的候选顺序是 `[7, 8, 9, 10]`，只取前三个，但本次请求禁止 token 8。正确结果是 `[7, 9, 10]`。如果先取前三再删除 8，就只剩 `[7, 9]`，此时 `score_candidates` 已经无法补回 10。
-
-这个需求只要覆盖 `select_candidates`。在 2.2 的模型类中把 `get_gr_model_state_cls` 的返回值改为 `FilteredModelState`。假设后端已支持按请求过滤，`ctx.options.filter_spec` 是将请求参数转换为设备可读形式后的过滤条件。
-
-```python
-class FilteredModelState(GRModelState):
-    requirements = Requirements(terminal_pre_top_k=True)
-
-    def select_candidates(self, ctx):
-        if ctx.metadata.is_last_stage:
-            return ctx.select(before_top_k=ctx.options.filter_spec)
-        return super().select_candidates(ctx)
-```
-
-- `requirements` 是类属性。`terminal_pre_top_k=True` 告诉框架在加载和准入时检查末步是否支持先过滤再截断。没有兼容路径时提前报错。
-- `select_candidates(ctx)` 是你提供的候选规则。默认 `sample_step` 每步调用它。非末步沿用父类的默认选择。
-- `ctx.select(...)` 是框架交给你调用的设备操作。它返回 [`SelectionResult`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/constraints/backend.py#L77-L95)，包含全局 token ID、模型对数概率、有效掩码和可选的有效数量。模型返回这份结果即可。
-
-若一个模型既要过滤又要重排，把 2.3 和 2.4 的两个方法放进同一个子类，并保留过滤所需的声明。请求参数也要同时提供两类操作所需的数据。**这两步的先后顺序已由默认算法保证，无需再写 `sample_step`。**
-
-### 2.5 什么情况下才要覆盖整个 `sample_step`
-
-如果模型要决定某一步究竟启用哪些操作，可以覆盖 `sample_step(ctx) -> BeamDecision`。例如，同一个模型服务三层和单层目录，只希望为经过 Decode 的完整路径重排。单层目录在 Prefill 就完成，直接使用原顺序。
-
-```python
-from dataclasses import replace
-
-class DecodeRankingState(CatalogModelState):
-    def sample_step(self, ctx):
-        decision = super().sample_step(ctx)
-        if ctx.metadata.kind is GRStageKind.PREFILL and ctx.metadata.is_last_stage:
-            return replace(decision, rerank=None)
-        return decision
-```
-
-让 `get_gr_model_state_cls` 返回 `DecodeRankingState` 即可启用这个变体。这里用到的 `GRStageKind` 是框架现有的阶段枚举。
-
-`super().sample_step(ctx)` 已经选择过一次候选，并根据阶段设置了动作。`replace` 只在单层目录的末步去掉重排函数。多层目录仍按 2.3 重排。这个方法用主机已有的阶段元数据判断，无需读取设备张量。
-
-| `BeamDecision` 字段 | 模型交给后端的内容 |
-| --- | --- |
-| `action` | Prefill 使用 `INITIALIZE`，Decode 使用 `ADVANCE` |
-| `candidates` | 本步选出的候选及有效性信息 |
-| `rerank` | 末步可选的排序函数。传函数本身，由后端在完整路径准备好后调用 |
-
-返回决策后，后端负责更新历史、必要的 KV 重排和结果发布。此处再调用一次 `ctx.select()` 会重复选择，直接调用 `advance()` 则可能重复推进状态。
-
-### 2.6 写代码时怎样快速检查
-
-| 你改了什么 | 用什么输入检查 | 应当看到什么 |
-| --- | --- | --- |
-| 只换模型或约束树 | 先按 2.1 提交两条请求 | 输出与输入一一对应，各自满足所选约束树 |
-| 增加末步重排 | 按 2.3 只给 A 加分，然后交换 A、B 的位置，参数也跟着交换 | 只有 A 的顺序改变，Y 的累计对数概率仍为 −1.10 |
-| 增加候选过滤 | K 为 3，屏蔽原第二名 | 原第四名补入，其他有效候选的相对顺序保持不变 |
-| 条件启用重排 | 分别使用单层和三层目录 | 单层不调用重排，三层只在最后一步调用一次，所有阶段各选择一次候选 |
-
-<details>
-<summary>展开查看框架默认实现、上下文字段和完整类型定义</summary>
-
-以下是公共层为以上用法提供的默认实现。接入模型时直接继承即可。
+[查看完整文件 `gr_model_state.py`](gr_model_state.py)。先读 `sample_step`。它每步调用一次 `select_candidates`，只在末步把可选的 `score_candidates` 交给后续排序使用。`requirements` 是能力声明。
 
 ```python
 class GRModelState:
+    # 能力声明。默认使用普通候选选择，不要求额外能力。
     requirements = Requirements()
-    score_candidates = None
+    score_candidates = None  # 默认按模型原始累计分数排序。
 
-    def select_candidates(self, ctx: SamplingContext) -> SelectionResult:
+    def sample_step(self, ctx) -> BeamDecision:
+        """每步的入口。选一次候选，返回本步要做的动作。"""
+        candidates = self.select_candidates(ctx)
+
+        # 第一个 token 用于初始化，后续 token 用于推进已有路径。
+        if ctx.metadata.kind == "prefill":
+            action = Action.INITIALIZE
+        else:
+            action = Action.ADVANCE
+
+        # 只有末步才交出重排函数。此时还没有完整路径，不能提前调用。
+        # 只生成一个 token 时，初始化和末步可以是同一步。
+        rerank = self.score_candidates if ctx.metadata.is_last_stage else None
+        return BeamDecision(action, candidates, rerank)
+
+    def select_candidates(self, ctx):
+        """为每个父节点选择候选，返回 token ID、原始对数概率和有效标记。"""
         return ctx.select()
 
-    def sample_step(self, ctx: SamplingContext) -> BeamDecision:
-        m = ctx.metadata
-        rows = self.select_candidates(ctx)
-        action = (Action.INITIALIZE if m.kind is GRStageKind.PREFILL
-                  else Action.ADVANCE)
-        return BeamDecision(action, rows,
-                            self.score_candidates if m.is_last_stage else None)
+
+class CatalogState(GRModelState):
+    # 示例要求在末步取 Top-K 之前过滤。这里只声明需求。
+    requirements = Requirements(terminal_pre_top_k=True)
+
+    def select_candidates(self, ctx):
+        """前几步沿用默认选择，末步先过滤再取 Top-K。"""
+        if not ctx.metadata.is_last_stage:
+            return super().select_candidates(ctx)
+
+        # 例如从 [7, 8, 9, 10] 取前三个，排除 8 后应得到 [7, 9, 10]。
+        return ctx.select(before_top_k=ctx.options.filter_spec)
+
+    def score_candidates(self, completed, options, *, out) -> None:
+        """只对末步保留的完整路径重排，把排序键写入 out。"""
+        # 示例按完整路径查加分。同一个末尾 token 可以属于不同路径。
+        bonus = options.prior_for(completed.token_ids, completed.valid_mask)
+
+        # 先复制再加分。原分 -1.10 加 0.20 后用 -0.90 排序，仍返回 -1.10。
+        out.copy_(completed.cumulative_logprob)
+        out.add_(bonus)
 ```
-
-[`SelectionRequest`、`SelectionResult`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/constraints/backend.py#L77-L95)、`GRStageMetadata` 和 `BeamBatchExecutionView` 已经存在。下面的类型草图省略项目导入和硬件实现。`Tensor` 表示当前 Worker 设备上的张量。
-
-```python
-from __future__ import annotations
-from dataclasses import dataclass
-from enum import Enum, auto
-from typing import Protocol
-
-class Action(Enum):
-    INITIALIZE = auto()
-    ADVANCE = auto()
-
-@dataclass(frozen=True, slots=True)
-class Requirements:
-    terminal_pre_top_k: bool = False
-    needs_full_window: bool = False
-    needs_history: bool = False
-    graph_candidate: bool = False  # 需由后端验证能否捕图。
-
-class Selector(Protocol):
-    def __call__(
-        self, *, before_top_k: FilterSpec | None = None
-    ) -> SelectionResult: ...
-
-@dataclass(frozen=True, slots=True)
-class SamplingContext:
-    metadata: GRStageMetadata
-    view: BeamBatchExecutionView
-    history: BeamHistoryView | None  # Prefill 或未申请历史时为 None
-    options: PromptOptionsView
-    select: Selector                # 绑定到本次调度及其输出缓冲区
-
-@dataclass(frozen=True, slots=True)
-class CompletedPaths:
-    token_ids: Tensor               # [B, W, D], 固定深度 D 的完整路径
-    cumulative_logprob: Tensor      # [B, W], FP32
-    valid_mask: Tensor              # [B, W], bool
-
-class TerminalScorer(Protocol):
-    def __call__(self, completed: CompletedPaths, options: PromptOptionsView,
-                 *, out: Tensor) -> None: ...
-
-@dataclass(frozen=True, slots=True)
-class BeamDecision:
-    action: Action
-    candidates: SelectionResult
-    rerank: TerminalScorer | None = None
-```
-
-| 对象 | 可以读取什么 | 生命周期和限制 |
-| --- | --- | --- |
-| `ctx.metadata` | 调度标识、阶段、输入输出状态引用、输出选项 | 沿用调度器传来的元数据 |
-| `ctx.view` | 请求顺序、输入宽度、输出宽度、候选数、行归属 | 描述本次调度的逻辑布局 |
-| `ctx.history` | 活跃前缀、原始累计对数概率和有效行 | 按请求和局部父节点访问。后端可以提供索引视图，只有明确申请且后端支持时才展开历史 |
-| `ctx.options` | 与逻辑请求绑定的参数 | 数据保留到会话结束，当前视图只在这次调用中借用 |
-| `ctx.select` | 当前阶段已绑定的候选选择能力 | 已确定投影输入和输出缓冲区。模型无需查找 Runner 或工作区 |
-| `BeamDecision` | 动作、候选、可选末步重排函数 | 返回给 Runner，由后端检查并执行一次 |
-
-`Requirements` 的四个标志分别说明额外需求。只在模型实际需要时声明。
-
-| 标志 | 哪种情况下使用 |
-| --- | --- |
-| `terminal_pre_top_k` | 末步必须在截断候选前执行过滤，如 2.4 |
-| `needs_full_window` | 规则需要同时读取整个投影窗口，不能仅靠逐块投影完成 |
-| `needs_history` | 选择时需要查看活跃父路径，例如根据前两个 SID token 判断第三个候选。只在末步读取 `completed` 时无需申请 |
-| `graph_candidate` | 规则可以尝试整步捕图。是否启用仍由后端验证 |
-
-`frozen=True` 只能防止字段重新绑定，无法阻止张量原地修改。模型不能修改借用的输入，把输入当作可写输出，也不能将请求指针或张量存入共享的模型实例。Runner 只接收约定的输出缓冲区，并保证设备工作结束前不会复用这些存储。
-
-</details>
 
 ## 三、加载时怎样绑定模型和投影
 
@@ -769,4 +528,4 @@ T1 定义接口和公共测试。T2、T3 在接口确定后可以并行开发。
 3. **边界条件。** 补充同分、空候选、有效数不足、非有限排序键、动态宽度、支持的 FP16 和 BF16 组合、取消、重载和换表。分别列出未支持或未运行的情况。
 4. **性能门槛。** 在相同设备和执行模式上重复测量基线，记录版本、命令、波动范围和峰值显存。确认没有新增主机等待、重复投影或在流式路径上分配完整 logits。超过约定时延或内存预算的可复现退化应阻止默认启用。
 
-*本文由 OpenAI Codex 协助整理和核对。使用 Python 3.12 检查了 12 段代码的语法，运行了第六节的独立算例，并用测试替身检查了调用顺序和拆批后的参数归属。设备算子、图回放和跨进程协议仍需在实现后分别验证。*
+*本文由 OpenAI Codex 协助整理和核对。使用 Python 3.12 检查了代码语法，运行了第六节算例，并用 CPU 张量和测试替身验证了 State 的候选选择与末步重排。设备算子、图回放和跨进程协议仍需在实现后分别验证。*
