@@ -68,11 +68,6 @@ class Window(NamedTuple):
     real: tuple
 
 
-class Eligible(NamedTuple):
-    window: Window
-    columns: tuple  # Ordered by table offset, restricted to real columns.
-
-
 class SelectionResult(NamedTuple):
     token_ids: tuple
     logprobs: tuple
@@ -80,68 +75,61 @@ class SelectionResult(NamedTuple):
     valid_counts: int
 
 
-def project_once(ctx):
-    """One row. Either reuse its window or call the bound projection."""
-    if isinstance(ctx.source, Window):
-        return ctx.source
-    return ctx.head(ctx.source)
+class BoundOps(NamedTuple):
+    """Expose the bound selection call, never a mutable Beam session."""
+
+    rec_constrained_topk: Callable
 
 
-def apply_temperature(window, temperatures):
-    # The one-row fixture uses a single temperature.
-    t, = temperatures
-    if not isfinite(t) or t < 0:
-        raise ValueError("expected a finite, nonnegative temperature")
-    return window._replace(values=tuple(
-        x / (t or 1.0) if real else -inf
-        for x, real in zip(window.values, window.real, strict=True)
-    ))
+def _reference_select(window, request, *, filter_spec=None):
+    """One complete selection over a projected row, using Python floats."""
+    (t,) = request.temperatures
+    k = request.top_k
+    if not isfinite(t) or t < 0 or k < 1:
+        raise ValueError("invalid temperature or candidate width")
+    # Use every real ID in the window for the denominator.
+    scaled = {
+        token: value / (t or 1.0)
+        for token, value, real in zip(window.ids, window.values, window.real, strict=True)
+        if real
+    }
+    peak = max(scaled.values())
+    log_sum = log(sum(exp(x - peak) for x in scaled.values()))
 
-
-def window_log_softmax(scaled):
-    peak = max(x for x, real in zip(scaled.values, scaled.real) if real)
-    total = sum(exp(x - peak) for x, real in zip(scaled.values, scaled.real) if real)
-    return scaled._replace(values=tuple(
-        (x - peak) - log(total) if real else -inf
-        for x, real in zip(scaled.values, scaled.real)
-    ))
-
-
-def apply_constraint(ctx, scores):
-    # For this fixture the table lookup for (root, step, prefix) is supplied.
-    columns = {token: i for i, token in enumerate(scores.ids) if scores.real[i]}
-    return Eligible(scores, tuple(columns[t] for t in ctx.request.successors))
-
-
-def filter_candidates(eligible, spec):
-    blocked = spec or ()
-    return Eligible(eligible.window, tuple(
-        i for i in eligible.columns if eligible.window.ids[i] not in blocked
-    ))
-
-
-def topk_candidates(eligible, k):
-    if k < 1:
-        raise ValueError("expected positive K")
-    w = eligible.window
-    order = sorted(eligible.columns, key=lambda i: -w.values[i])[:k]
-    count = len(order)
+    # The fixture supplies the successors for the current root, prefix and step.
+    # Stable sorting preserves table order on a tie. Never truncate before filtering.
+    blocked = filter_spec if filter_spec is not None else ()
+    eligible = [token for token in request.successors if token not in blocked]
+    winners = sorted(eligible, key=lambda token: -scaled[token])[:k]
+    count = len(winners)
     return SelectionResult(
-        tuple(w.ids[i] for i in order) + (0,) * (k - count),
-        tuple(w.values[i] for i in order) + (-inf,) * (k - count),
+        tuple(winners) + (0,) * (k - count),
+        tuple((scaled[token] - peak) - log_sum for token in winners) + (-inf,) * (k - count),
         (True,) * count + (False,) * (k - count),
         count,
     )
 
 
-def constrained_topk(ctx, *, before_top_k=None):
-    window = project_once(ctx)
-    scaled = apply_temperature(window, ctx.request.temperatures)
-    scores = window_log_softmax(scaled)
-    legal = apply_constraint(ctx, scores)
-    if before_top_k is not None:
-        legal = filter_candidates(legal, before_top_k)
-    return topk_candidates(legal, ctx.request.top_k)
+def bind_ops(*, head=None, needs_filter=False, supports_filter=True):
+    """A worker binds a compatible CPU test double before sampling."""
+    if needs_filter and not supports_filter:
+        raise ValueError("missing pre_top_k_filter")
+
+    def rec_constrained_topk(source, request, *, filter_spec=None):
+        if filter_spec is not None and not supports_filter:
+            raise ValueError("missing pre_top_k_filter")
+        if not isinstance(source, Window):
+            if head is None:
+                raise ValueError("projected rows required")
+            source = head(source)
+        return _reference_select(source, request, filter_spec=filter_spec)
+
+    return BoundOps(rec_constrained_topk)
+
+
+def sample_table(ctx):
+    rows = ctx.ops.rec_constrained_topk(ctx.source, ctx.request)
+    return beam_decision(ctx, rows)
 
 
 def beam_decision(ctx, candidates, *, rerank=None):
@@ -154,22 +142,23 @@ class BeamSampler:
     requirements = frozenset()
 
     def __call__(self, ctx):
-        return beam_decision(ctx, constrained_topk(ctx))
-
-
-def rank_paths(completed, options, *, out):
-    """The CPU fixture stores one prompt's completed paths in reference order."""
-    for i, (path, score) in enumerate(completed):
-        out[i] = score + options.prior.get(path, 0)
+        rows = ctx.ops.rec_constrained_topk(ctx.source, ctx.request)
+        return beam_decision(ctx, rows)
 
 
 class CatalogSampler(BeamSampler):
     requirements = frozenset({"terminal_pre_top_k", "terminal_rerank"})
 
     def __call__(self, ctx):
-        predicate = ctx.options.filter_spec if ctx.metadata.is_last_stage else None
-        rows = constrained_topk(ctx, before_top_k=predicate)
+        spec = ctx.options.filter_spec if ctx.metadata.is_last_stage else None
+        rows = ctx.ops.rec_constrained_topk(ctx.source, ctx.request, filter_spec=spec)
         return beam_decision(ctx, rows, rerank=rank_paths)
+
+
+def rank_paths(completed, options, *, out):
+    """The CPU fixture stores one prompt's completed paths in reference order."""
+    for i, (path, score) in enumerate(completed):
+        out[i] = score + options.prior.get(path, 0)
 
 
 class CatalogState(GRModelState):
@@ -230,6 +219,7 @@ def example_context(stage):
     # The large padding value would dominate a softmax over physical columns.
     return SimpleNamespace(
         metadata=stage,
+        ops=bind_ops(needs_filter=True),
         source=Window(
             (7, 8, 9, 10, 11, 0),
             tuple(map(log, (0.40, 0.25, 0.15, 0.12, 0.08))) + (1000.0,),
@@ -249,31 +239,47 @@ def check_selection():
         calls.append(hidden)
         return projected
 
-    ctx.head = head
-    default = BeamSampler()(ctx).candidates
-    assert calls == [] and default.valid_counts == 3
-    assert default.token_ids == (7, 8, 9) and all(default.valid_mask)
+    sampler = CatalogSampler()
+    default = sample_table(ctx).candidates
+    expected = sampler(ctx).candidates
+    assert default.valid_counts == 3 and all(default.valid_mask)
+    assert default.token_ids == (7, 8, 9)
+
+    # The same sampler runs on both an already projected and a hidden-row path.
+    ctx.ops = bind_ops(head=head, needs_filter=True)
+    assert sampler(ctx).candidates == expected and not calls
     ctx.source = (0.0, 1.0)
-    result = constrained_topk(ctx, before_top_k={8})
-    assert calls == [ctx.source]
+    result = sampler(ctx).candidates
+    assert calls == [ctx.source] and result == expected
     assert result.token_ids == (7, 9, 10) and result.valid_counts == 3
     for x, p in zip(result.logprobs, (0.40, 0.15, 0.12), strict=True):
         assert isclose(x, log(p), abs_tol=1e-12)
     assert default.logprobs[0] == result.logprobs[0]
+
+    try:
+        bind_ops(needs_filter=True, supports_filter=False)
+    except ValueError as exc:
+        assert str(exc) == "missing pre_top_k_filter"
+    else:
+        raise AssertionError("unsupported filter was accepted")
+
     ctx.source = projected
+    ctx.ops = bind_ops(supports_filter=False)
     ctx.request.temperatures = (0.0,)
-    assert constrained_topk(ctx) == default
+    assert BeamSampler()(ctx).candidates == default
     ctx.request.temperatures = (2.0,)
     total = sum(p ** 0.5 for p in (0.40, 0.25, 0.15, 0.12, 0.08))
-    assert isclose(constrained_topk(ctx).logprobs[0], log(0.40 ** 0.5 / total))
+    assert isclose(sample_table(ctx).candidates.logprobs[0], log(0.40 ** 0.5 / total))
     ctx.request.successors = (10,)
-    sparse = constrained_topk(ctx)
+    sparse = sample_table(ctx).candidates
     assert sparse.valid_mask == (True, False, False) and sparse.valid_counts == 1
-    empty = constrained_topk(ctx, before_top_k={10})
+    ctx.ops = bind_ops(needs_filter=True)
+    ctx.options.filter_spec = {10}
+    empty = sampler(ctx).candidates
     assert not any(empty.valid_mask) and empty.valid_counts == 0
     ctx.source = projected._replace(values=(1.0,) * 6)
     ctx.request.successors = (10, 7, 9, 8)
-    assert constrained_topk(ctx).token_ids == (10, 7, 9)
+    assert sample_table(ctx).candidates.token_ids == (10, 7, 9)
     print("Selection", result)
 
 
