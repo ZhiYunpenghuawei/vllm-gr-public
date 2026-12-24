@@ -4,9 +4,9 @@
 
 > **设计状态**
 >
-> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
+> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第一节末尾展示当前接入方式，第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
 
-**每次 Beam 调度需要选取候选时，Runner 都通过 `sample_step(ctx)` 调用模型的推荐规则。** 模型在这里选择候选，决定初始化还是推进 Beam，并在需要时提供最终排序函数。后端负责把决策写入设备状态。使用默认约束表搜索的模型不需要额外定义类。
+**按本提案，每次 Beam 调度需要选取候选时，Runner 都通过 `sample_step(ctx)` 调用模型的推荐规则。** 模型在这里选择候选，决定初始化还是推进 Beam，并在需要时提供最终排序函数。后端负责把决策写入设备状态。使用默认约束表搜索的模型不需要额外定义类。
 
 | 我想了解 | 阅读顺序 |
 | --- | --- |
@@ -67,6 +67,31 @@ flowchart TB
 本规划覆盖 CUDA V2 和原生 Ascend。假设某条模型规则需要在 Top-K 前执行一个新谓词，目前只有 CUDA 实现了该能力，那么该规则可以先在 CUDA 运行。原生 Ascend 在执行前明确报告缺失的能力，其他使用默认规则的请求仍可正常运行。
 
 模型专属的设备算子可由接入方提供，也可以由相应后端的维护者协助实现。框架只验证各后端已声明支持的组合。其他硬件的迁移、具体模型接入和业务精度评测都不属于这五项任务。
+
+### 目前怎么接入一个新模型
+
+如果 vLLM 和目标后端已经支持新模型的主干，沿用默认 Beam 搜索就不用写新的 State。用新模型的分词器编译约束表，在 [`table.yaml`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/docs/configuration/constraint_tables.md#L58-L82) 中配置表路径和 Beam 宽度，然后加载模型并调用 `beam_search()`。
+
+```python
+from vllm_gr import GRLLM
+from vllm_gr.sampling_params import BeamSearchParams
+
+params = BeamSearchParams(
+    beam_width=128,
+    max_tokens=5,  # 起始标记 + 3 个 SID token + 结束标记
+    begin_token="<|sid_begin|>",
+    end_token="<|sid_end|>",
+    ignore_eos=True,
+)
+
+with GRLLM(model="/models/my_rec", config="table.yaml") as llm:
+    outputs = llm.beam_search([{"prompt": "推荐一段视频"}], params)
+    print([seq.text for seq in outputs[0].sequences])
+```
+
+这里假设模型使用上述起止标记，配置中的 Beam 宽度为 128。主干尚未被 vLLM 支持时，需要先完成模型注册和适配。
+
+目前，[CUDA](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L937-L1075) 和[原生 Ascend](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/platforms/npu/beam_runner.py#L403-L480) 各自在 Runner 中选择候选、推进 Beam。新模型如果要改变这套规则，通常得分别改两处。第二节的 `GRModelState` 就是为了让模型把这套规则写一次。
 
 ## 二、GRModelState 的三个接口
 
