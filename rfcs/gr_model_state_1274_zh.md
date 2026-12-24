@@ -1,10 +1,10 @@
 # vLLM-GR 跨硬件解码中的 GRModelState 接口与 Beam 单步执行
 
-本文是 [RFC #1274](https://github.com/vllm-project/vllm-gr/issues/1274#4-proposed-grmodelstate-architecture) 和[详细实施方案](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-8018212654)的中文版本，结合了[架构评审](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7987972463)和[补充讨论](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7988121447)。文中的源码链接固定在 [vLLM-GR `aaadfe6c`](https://github.com/vllm-project/vllm-gr/commit/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a)，便于逐段核对。
+本文是 [RFC #1274](https://github.com/vllm-project/vllm-gr/issues/1274#4-proposed-grmodelstate-architecture) 和[详细实施方案](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-8018212654)的中文版本，结合了[架构评审](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7987972463)和[补充讨论](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7988121447)。除标注的接入 PR 外，源码链接固定在 [vLLM-GR `aaadfe6c`](https://github.com/vllm-project/vllm-gr/commit/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a)，便于逐段核对。
 
 > **设计状态**
 >
-> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第一节末尾展示当前接入方式，第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
+> `GRModelState`、`SamplingContext`、公共 `BeamDecision` 和 `BeamBatchItemV3` 等名称均为提案。第一节末尾区分了 MiniOneRec 的实际适配改动和流程扩展示例，第六节的 CPU 算例可以单独运行。其他代码展示拟议的接口及调用关系。
 
 **按本提案，每次 Beam 调度需要选取候选时，Runner 都通过 `sample_step(ctx)` 调用模型的推荐规则。** 模型在这里选择候选，决定初始化还是推进 Beam，并在需要时提供最终排序函数。后端负责把决策写入设备状态。使用默认约束表搜索的模型不需要额外定义类。
 
@@ -68,30 +68,55 @@ flowchart TB
 
 模型专属的设备算子可由接入方提供，也可以由相应后端的维护者协助实现。框架只验证各后端已声明支持的组合。其他硬件的迁移、具体模型接入和业务精度评测都不属于这五项任务。
 
-### 目前怎么接入一个新模型
+### 以 MiniOneRec 为例，接入新模型要改哪些代码
 
-如果 vLLM 和目标后端已经支持新模型的主干，沿用默认 Beam 搜索就不用写新的 State。用新模型的分词器编译约束表，在 [`table.yaml`](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/docs/configuration/constraint_tables.md#L58-L82) 中配置表路径和 Beam 宽度，然后加载模型并调用 `beam_search()`。
+MiniOneRec 基于 Qwen2。[#1266](https://github.com/vllm-project/vllm-gr/pull/1266) 复用了已有 Beam 搜索。下面是两个在审 PR 的简化代码。
+
+**第一步，声明模型特性。** [#1267](https://github.com/vllm-project/vllm-gr/pull/1267/files)（`b8708b2a`）给 Qwen2 配置 `preserve_bf16_rounding`，让 `cuda_family.py` 为编译模式下的 BF16 约束表搜索应用精度默认值。新增的 `qk_norm` 开关用于无约束模式，防止 Qwen2 误用 Qwen3 的 Q/K 归一化编译设置。
+
+**第二步，修改后端的模型检查。** [#1287](https://github.com/vllm-project/vllm-gr/pull/1287/files)（`6d9263ce`）在原生 Ascend Runner 中放行未量化的 `Qwen2ForCausalLM`。MiniOneRec 配置没有 `head_dim`，所以计算 KV 布局、后缀显存和预热形状时改用 `model.get_head_size()`。
 
 ```python
-from vllm_gr import GRLLM
-from vllm_gr.sampling_params import BeamSearchParams
+# vllm_gr/models/__init__.py · #1267
+class ModelFeatures(NamedTuple):
+    preserve_bf16_rounding: bool = False
+    fused_qkv: bool = False
+    unquantized_moe: bool = False
+    qk_norm: bool = False
 
-params = BeamSearchParams(
-    beam_width=128,
-    max_tokens=5,  # 起始标记 + 3 个 SID token + 结束标记
-    begin_token="<|sid_begin|>",
-    end_token="<|sid_end|>",
-    ignore_eos=True,
-)
+_FEATURES = {
+    "qwen2": ModelFeatures(preserve_bf16_rounding=True),
+    "qwen3": ModelFeatures(preserve_bf16_rounding=True, fused_qkv=True, qk_norm=True),
+    "qwen3_moe": ModelFeatures(fused_qkv=True, unquantized_moe=True),
+}
 
-with GRLLM(model="/models/my_rec", config="table.yaml") as llm:
-    outputs = llm.beam_search([{"prompt": "推荐一段视频"}], params)
-    print([seq.text for seq in outputs[0].sequences])
+# vllm_gr/platforms/npu/model_runner.py · #1287
+# AscendModelRunner._validate_model()
+model_type = config.hf_config.model_type
+qwen2 = model_type == "qwen2" and config.architecture == "Qwen2ForCausalLM"
+if config.quantization is not None or (
+    not qwen2 and model_type not in ("qwen3", "qwen3_moe")
+):
+    raise NotImplementedError(...)
 ```
 
-这里假设模型使用上述起止标记，配置中的 Beam 宽度为 128。主干尚未被 vLLM 支持时，需要先完成模型注册和适配。
+**如果还要改推荐流程呢？** 假设某个模型要求只在末步先过滤再取 Top-K。沿用当前架构，[CUDA](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L984-L1020) 和[原生 Ascend](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/platforms/npu/beam_runner.py#L417-L432) 的采样入口各要判断一次。下面是示意代码，`final_filter` 和算子名仅作示例，两份 PR 都没有加入这条规则。
 
-目前，[CUDA](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L937-L1075) 和[原生 Ascend](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/platforms/npu/beam_runner.py#L403-L480) 各自在 Runner 中选择候选、推进 Beam。新模型如果要改变这套规则，通常得分别改两处。第二节的 `GRModelState` 就是为了让模型把这套规则写一次。
+```python
+# CUDA · GPUBeamStageRunner.sample()
+if m.is_last_stage and self.final_filter is not None:
+    candidates = cuda_filter_then_topk(..., self.final_filter)
+else:
+    candidates = cuda_topk(...)
+
+# Ascend · AscendBeamExecution._sample_stage()
+if metadata.is_last_stage and self.final_filter is not None:
+    candidates = ascend_filter_then_topk(..., self.final_filter)
+else:
+    candidates = ascend_topk(...)
+```
+
+重复的是“哪一步启用过滤”。第二节把这个判断放进模型的 `select_candidates()`，两个后端各自实现过滤和 Top-K。模型精度、准入和 KV 布局仍由原来的模块负责。
 
 ## 二、GRModelState 的三个接口
 
