@@ -26,7 +26,7 @@ case "${1:-cuda}" in
     npu_build_files=(docker/npu-ci.hcl docker/ascend/runtime-constraints.txt
       docker/ascend/triton-torch-cxx20.patch docker/ascend/xllm-ops-info.patch
       tools/npu/build_xllm_binding.py tools/packaging/apply_gr_cli_patch.py
-      docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch)
+      docs/cli/patches/vllm-0.36.0-gr-cli.patch)
     ;;
   *) echo "Usage: $0 [cuda|npu]" >&2; exit 2 ;;
 esac

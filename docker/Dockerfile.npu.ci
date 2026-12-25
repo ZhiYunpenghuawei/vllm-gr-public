@@ -35,8 +35,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         'setuptools-scm>=8' 'setuptools-rust>=1.9' wheel jinja2 \
     && rm -rf /tmp/torch-wheels
 
-RUN git clone --depth 1 --branch v0.36.0rc0 https://github.com/vllm-project/vllm.git /opt/vllm-src \
-    && test "$(git -C /opt/vllm-src rev-parse HEAD)" = "86057816a993ee69884bd171e6dc5def9497b5ac"
+RUN git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm.git /opt/vllm-src \
+    && test "$(git -C /opt/vllm-src rev-parse HEAD)" = "770a0d5eab903ce8c34f7fd24334cb190dabae94"
 RUN --mount=type=cache,target=/root/.cache/pip \
     env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
         --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
@@ -63,7 +63,7 @@ ENV VLLM_TARGET_DEVICE=empty \
 
 COPY docker/ascend/runtime-constraints.txt /opt/vllm-native-constraints.txt
 RUN python3 -c "from importlib.metadata import version; \
-    assert version('vllm') == '0.36.0rc0+empty'; \
+    assert version('vllm') == '0.36.0+empty'; \
     assert version('torch') == '2.14.0+cpu'; \
     assert version('torch-npu') == '2.14.0'"
 
@@ -125,7 +125,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         -c /opt/vllm-native-constraints.txt -e '.[grpc]'
 
 # Keep the upgraded vLLM 0.36 CLI contract used by both backends.
-COPY docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch docs/cli/patches/
+COPY docs/cli/patches/vllm-0.36.0-gr-cli.patch docs/cli/patches/
 COPY tools/packaging/apply_gr_cli_patch.py tools/packaging/
 RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/packaging/apply_gr_cli_patch.py
 
@@ -175,7 +175,7 @@ from triton.backends import backends
 pins = dict(line.split('==', 1) for line in
             Path('/opt/vllm-native-constraints.txt').read_text().splitlines()
             if line and not line.startswith('#'))
-pins['vllm'] = '0.36.0rc0+empty'
+pins['vllm'] = '0.36.0+empty'
 actual = {name: version(name) for name in pins}
 assert actual == pins, (actual, pins)
 assert find_spec('vllm_ascend') is None
