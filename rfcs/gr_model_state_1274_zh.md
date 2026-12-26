@@ -15,16 +15,19 @@
 
 ### 关联 PR 速查
 
-| 上游工作 | 已有或拟提供的能力 | [#1274](https://github.com/vllm-project/vllm-gr/issues/1274) 需要补齐的部分 |
-| --- | --- | --- |
-| [#1149](https://github.com/vllm-project/vllm-gr/pull/1149) | 按需计算物理行归属 | T1a 把行映射到逻辑请求和参数，验证父节点身份 |
-| [#955](https://github.com/vllm-project/vllm-gr/pull/955) | 平台算子封装和环境探测 | T1b-1 统一表选择接口，随第一个真实调用方一起接入 |
-| [#1014](https://github.com/vllm-project/vllm-gr/pull/1014) 草稿 | 首次加载与在线换表共用入口 | T1b-2 适配现有 Runner，绑定资源与表版本 |
-| [#1253](https://github.com/vllm-project/vllm-gr/pull/1253)、[#1153](https://github.com/vllm-project/vllm-gr/pull/1153) | 共享窗口算分，区分有效词表与物理宽度 | T1b-3 统一结果并跨端对照 |
-| [#1203](https://github.com/vllm-project/vllm-gr/pull/1203)、[#1204](https://github.com/vllm-project/vllm-gr/pull/1204) | 按根路由，扩展定长 Trie 与图回放 | T3 复用请求形式。新格式的计分一致性单独集成 |
-| [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) | Beam 客户端提交、拒绝与回收 | T1c 增加有版本的逐输入参数，验证端到端交付 |
-| [#1019](https://github.com/vllm-project/vllm-gr/pull/1019)、[#960](https://github.com/vllm-project/vllm-gr/pull/960) | CUDA 批量推进和末步 KV 处理 | T2-2 贯通末步标志，单请求和批处理都只提交一次 |
-| [#1202](https://github.com/vllm-project/vllm-gr/pull/1202)、[#1288](https://github.com/vllm-project/vllm-gr/pull/1288) | Ascend 分层和算子提供者迁移 | T3 将公共决策接入原生后端，保持结果与算子库解耦 |
+| 任务与分工 | 相关 PR |
+| --- | --- |
+| [T1a 共享 Beam 接口](#t1a-共享-beam-接口) | [#1149](https://github.com/vllm-project/vllm-gr/pull/1149) |
+| [T1b-1 表选择接口](#t1b-1-表选择接口) | [#955](https://github.com/vllm-project/vllm-gr/pull/955) |
+| [T1b-2 加载与换表](#t1b-2-加载与换表) | [#1014](https://github.com/vllm-project/vllm-gr/pull/1014)、[#1086](https://github.com/vllm-project/vllm-gr/pull/1086) |
+| [T1b-3 候选计分与词表边界](#t1b-3-候选计分与词表边界) | [#1253](https://github.com/vllm-project/vllm-gr/pull/1253)、[#1153](https://github.com/vllm-project/vllm-gr/pull/1153) |
+| [T1c 请求参数与结果交付](#t1c-请求参数与结果交付) | [#1231](https://github.com/vllm-project/vllm-gr/pull/1231)、[#1126](https://github.com/vllm-project/vllm-gr/pull/1126)、[#1238](https://github.com/vllm-project/vllm-gr/pull/1238)、[#1025](https://github.com/vllm-project/vllm-gr/pull/1025)、[#987](https://github.com/vllm-project/vllm-gr/pull/987)、[#1178](https://github.com/vllm-project/vllm-gr/pull/1178)、[#1194](https://github.com/vllm-project/vllm-gr/pull/1194) |
+| [T2-1 CUDA 采样接入](#t2-1-cuda-采样接入) | [#955](https://github.com/vllm-project/vllm-gr/pull/955)、[#1149](https://github.com/vllm-project/vllm-gr/pull/1149) |
+| [T2-2 CUDA 状态推进与末步重排](#t2-2-cuda-状态推进与末步重排) | [#1019](https://github.com/vllm-project/vllm-gr/pull/1019)、[#960](https://github.com/vllm-project/vllm-gr/pull/960) |
+| [T2-3 CUDA 兼容性验证](#t2-3-cuda-兼容性验证) | [#901](https://github.com/vllm-project/vllm-gr/pull/901)、[#692](https://github.com/vllm-project/vllm-gr/pull/692)、[#1020](https://github.com/vllm-project/vllm-gr/pull/1020)、[#1263](https://github.com/vllm-project/vllm-gr/pull/1263)、[#1276](https://github.com/vllm-project/vllm-gr/pull/1276)、[#1317](https://github.com/vllm-project/vllm-gr/pull/1317) |
+| [T3-1 原生 Ascend 采样接入](#t3-1-原生-ascend-采样接入) | [#1086](https://github.com/vllm-project/vllm-gr/pull/1086)、[#1202](https://github.com/vllm-project/vllm-gr/pull/1202) |
+| [T3-2 Ascend 根表路由与计分](#t3-2-ascend-根表路由与计分) | [#1203](https://github.com/vllm-project/vllm-gr/pull/1203)、[#1253](https://github.com/vllm-project/vllm-gr/pull/1253)、[#1153](https://github.com/vllm-project/vllm-gr/pull/1153) |
+| [T3-3 Ascend 状态推进与算子切换](#t3-3-ascend-状态推进与算子切换) | [#1288](https://github.com/vllm-project/vllm-gr/pull/1288) |
 
 本文的接入位置以 [GR `e4ac472`](https://github.com/vllm-project/vllm-gr/commit/e4ac47261690a775144b6757352ad3a3ceab9816) 为基准，已包含 [#1086](https://github.com/vllm-project/vllm-gr/pull/1086)、[#1231](https://github.com/vllm-project/vllm-gr/pull/1231) 和 vLLM 0.36.0 升级 [#1318](https://github.com/vllm-project/vllm-gr/pull/1318)。下文保留[架构评审](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7987972463)、[补充讨论](https://github.com/vllm-project/vllm-gr/issues/1274#issuecomment-7988121447)及 `aaadfe6c`、`4347073e` 对应的源码示例，方便对照历史实现。
 
@@ -802,17 +805,14 @@ T5 需要单独设计调度策略。普通生成继续走原生路径，只有�
 
 ## 九、任务拆分与验收
 
-**T1～T3 的共同目标是让模型规则只写一次。** 使用两个平台都支持的操作时，模型作者可以替换采样或末步排序规则，无须改 CUDA 和 Ascend 的 Runner。下列清单跟踪 [#1274](https://github.com/vllm-project/vllm-gr/issues/1274) 需要交付的工作。关联 PR 按 2026-12-26 的版本梳理，各自独立评审和合入。具体分工待认领。
-
-| 处理方式 | 适用情况 | 如何交付 |
-| --- | --- | --- |
-| 直接复用 | 原 PR 已覆盖所需行为 | 在接入点补验证，保留原实现 |
-| 小范围协调 | 只差一个参数、调用位置或边界用例 | 计划与作者确认。若原 PR 已合入或不适合调整，由我们在对应适配任务里补齐 |
-| 单独实现 | 需要改变职责、重做接口或跨模块接入 | 原 PR 保持原范围。我们基于它的成果另开 PR，实现缺口并承担集成测试 |
-
 ### 9.1 分工和启动顺序
 
-**T1a 先给出可运行的契约和 CPU 用例。** 之后 T1b、T1c、T2、T3 可以并行。CUDA 与 Ascend 先用测试替身、固定候选和分数验证状态推进，各自接上真实的算子绑定和参数传输后再做真机验收。[#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 提供最终计分对齐需要的语义，开发其他部分时可以先用固定分数。
+- **首期目标** OneRec 和 MiniOneRec 在 CUDA V2 和原生 Ascend 共用一份表约束采样与末步重排规则。
+- **启动顺序** T1a 提供 CPU 用例后，T1b、T1c、T2、T3 并行。两端分别接入 T1b 和 T1c 后做真机验收。
+- **分工约定** 下列作者改动均为建议。原 PR 已合入或不便调整时，由我们在对应任务中补齐。勾选框只跟踪本次重构。
+
+<details>
+<summary>查看任务依赖图</summary>
 
 ```mermaid
 flowchart TD
@@ -836,75 +836,195 @@ flowchart TD
     F["#1253 · 共享窗口计分"] --> P
 ```
 
-图中的箭头表示交付物之间的依赖。关联 PR 可以按各自进度合入。已经合入的按当前代码接入，尚在评审的先以现有接口开发，差异保留在 [#1274](https://github.com/vllm-project/vllm-gr/issues/1274) 对应的适配层里。
+</details>
 
 ### 9.2 T1 公共框架
 
-#### T1a 模型接口与执行规则
+#### T1a 共享 Beam 接口
 
-- [ ] **单独实现公共契约。** 定义只读阶段上下文、投影输入、默认采样器、`BeamDecision` 和可选的末步重排函数。复用 `GRStageMetadata`、`BeamBatchExecutionView`、`SelectionRequest` 和 `SelectionResult`。每次加载模型后绑定一次 `custom_sampler(default)`。每次调度只允许一个消费者占用待执行记录，Runner 校验决策后才取得写权限。
-- **复用 [#1149](https://github.com/vllm-project/vllm-gr/pull/1149)。** 它按需推导物理行及请求内的父索引。T1a 负责把这些行映射到当前代次的请求参数，检查跨请求父索引和重复消费。该 PR 合入前可直接用已有执行视图。
-- **交付给其他任务。** 提供无设备 SDK 依赖的两套适配器替身，执行同一个默认采样器和第六节的末步重排。覆盖阶段 0、1、2，Decode 索引 0、1，末步 Prefill、重复父节点、投影头与采样器不兼容、重复回调和旧代次回调。T1b 接选择器，T1c 接请求身份，T2、T3 复用同一批用例。
+- **目标** 两个后端使用同一份采样器，只有 Runner 能提交决策。
+- **相关 PR** [#1149](https://github.com/vllm-project/vllm-gr/pull/1149) 按需计算物理行归属和请求内父索引。
+- **作者配合** 无需改动，可先用现有执行视图。
+- **我们负责**
+  - 复用 `GRStageMetadata` 和 `BeamBatchExecutionView`，按请求和代次提供只读上下文。
+  - 定义投影输入、默认采样器、`BeamDecision` 和可选末步重排。每次加载只绑定一次 `custom_sampler(default)`。
+  - 校验父索引和采样器兼容性，每次调度只允许一个消费者取得执行权。
+- [ ] **验收** 两个 CPU 适配器替身运行默认采样及第六节重排，对照[参考实现](https://github.com/vllm-project/vllm-gr/blob/aaadfe6c1b9d5ddb3469c2c20e0a9e4c415ffb8a/vllm_gr/v1/beam/cpu_reference.py#L310-L389)。覆盖末步 Prefill、重复父节点、重复调用和过期回调。
 
-#### T1b 算子绑定与能力检查
+#### T1b-1 表选择接口
 
-- [ ] **T1b-1 · 基于 [#955](https://github.com/vllm-project/vllm-gr/pull/955) 单独实现表选择接口。** 复用 [#953](https://github.com/vllm-project/vllm-gr/issues/953) 和 [#955](https://github.com/vllm-project/vllm-gr/pull/955) 提出的平台绑定思路。按 3.2 实现强类型 `BoundOps.rec_constrained_topk(source, request, *, filter_spec=None) -> SelectionResult`。选择第一个完成集成的后端，把绑定和实际调用方放在同一份改动中交付。可以先接 T2-1，也可以先接 T3-1、T3-2，另一端独立评审。
+- **目标** 两个平台用同一个接口返回全局 ID、模型对数概率和有效位。
+- **相关 PR** [#955](https://github.com/vllm-project/vllm-gr/pull/955) 按平台延迟加载算子，供 `check-env` 探测环境。[CUDA](https://github.com/vllm-project/vllm-gr/blob/b8421abba154e6a4c72e0b8e0f0703c1a416e64a/vllm_gr/ops/cuda/bundle.py#L706-L717) 返回有效位和计数，[Ascend](https://github.com/vllm-project/vllm-gr/blob/b8421abba154e6a4c72e0b8e0f0703c1a416e64a/vllm_gr/platforms/npu/ops/bundle.py#L376-L422) 返回两个张量。
+- **作者配合** 无需改动。[统一环境探测](https://github.com/vllm-project/vllm-gr/pull/955#pullrequestreview-6506275625)可独立推进。
+- **我们负责**
+  - 基于 [#953](https://github.com/vllm-project/vllm-gr/issues/953) 的平台分工，复用 `GRPlatform`、现有工厂和 `ConstraintBackend.select_request`，实现第 3.2 节的 `BoundOps.rec_constrained_topk`。
+  - 后端按根表和词表映射转换 `SelectionResult`。执行前检查投影、精度、布局、过滤和图能力。
+- [ ] **验收** 首个真实调用方与接口一起交付，任选 T2-1 或 T3-1 加 T3-2。保留五个旧导出和融合路径。
 
-  **差距在哪里？** [#955](https://github.com/vllm-project/vllm-gr/pull/955) 的 `check-env` 已使用探测结果。[CUDA 包装层](https://github.com/vllm-project/vllm-gr/blob/b8421abba154e6a4c72e0b8e0f0703c1a416e64a/vllm_gr/ops/cuda/bundle.py#L706-L717) 返回的结果带有效位和计数，[Ascend 包装层](https://github.com/vllm-project/vllm-gr/blob/b8421abba154e6a4c72e0b8e0f0703c1a416e64a/vllm_gr/platforms/npu/ops/bundle.py#L376-L422) 直接返回两个张量。共享采样器需要全局 ID、可比较的模型对数概率和有效位。由持有根表、词表映射和归一化窗口的后端完成转换，复用 `GRPlatform`、现有工厂和 `ConstraintBackend.select_request`。
+#### T1b-2 加载与换表
 
-  **保留独立边界。** 平台可以在内部复用算子集合。模型只拿到表选择器，Beam 和 KV 由 Runner 更新，Attention 仍由现有后端负责。按 [#955 审查建议](https://github.com/vllm-project/vllm-gr/pull/955#pullrequestreview-6506275625)，CLI 和 Worker 就绪检查的统一探测可独立交付。模型加载和请求准入仍需核对表、投影、过滤、精度、布局和图能力。保留 3.6 的五个旧导出和原有融合边界，记录 vLLM IR 的适用性。
+- **目标** 会话始终使用同一代约束表和投影资源。
+- **相关 PR**
+  - [#1014](https://github.com/vllm-project/vllm-gr/pull/1014) 草稿把资源管理移入具体 Runner，首次加载与换表共用[加载入口](https://github.com/vllm-project/vllm-gr/blob/9580c05d0ce237aca0c099e0146229ee2d86de34/vllm_gr/v1/worker/model_runner_patch.py#L84-L113)。
+  - [#1086](https://github.com/vllm-project/vllm-gr/pull/1086) 提供当前原生 Ascend Runner。
+- **作者配合** 无需改动。旧目录到当前后端的适配由我们负责。
+- **我们负责**
+  - 适配 CUDA V2 和原生 Ascend，加载与换表沿用相同的词表策略。
+  - 投影、表、工作区和选择器就绪后一起发布。失败时保留旧版本，最后一个消费者退出后释放旧资源。
+- [ ] **验收** 覆盖换表成功、预热失败回滚、换表后旧回调迟到。
 
-- [ ] **T1b-2 · 在 [#1014](https://github.com/vllm-project/vllm-gr/pull/1014) 的加载方案上补资源生命周期。** 复用首次加载与在线替换共用一个[加载入口](https://github.com/vllm-project/vllm-gr/blob/9580c05d0ce237aca0c099e0146229ee2d86de34/vllm_gr/v1/worker/model_runner_patch.py#L84-L113)的设计。草稿的 Ascend 代码仍在旧的 `v1/worker/npu/`，我们单独适配 CUDA V2 和 [#1086](https://github.com/vllm-project/vllm-gr/pull/1086) 之后的原生 Ascend。首次加载和换表采用同一词表策略，投影、表、工作区和算子全部准备好再发布。失败时丢弃新资源并保留原绑定。旧代次的最后一个消费者退出后再释放。验证换表成功、预热失败和换表后旧回调迟到。
+#### T1b-3 候选计分与词表边界
 
-- [ ] **T1b-3 · 复用 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253)、[#1153](https://github.com/vllm-project/vllm-gr/pull/1153)，补统一结果验证。** [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 在去除填充的共享窗口内计算分数，[#1153](https://github.com/vllm-project/vllm-gr/pull/1153) 区分逻辑词表与物理投影宽度。分别检查全量、紧凑和流式输入的全局 ID、有效位、有效数、截断处同分和模型概率。一次调用只选一次，隐藏状态只投影一次，已有 logits 直接复用。缺失过滤能力时在写状态前拒绝。
+- **目标** 相同输入在两端选出相同候选，模型分数可直接比较。
+- **相关 PR**
+  - [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 在共享窗口内排除填充后归一化，再给合法候选计分。
+  - [#1153](https://github.com/vllm-project/vllm-gr/pull/1153) 用运行时词表大小限定合法 ID，区分逻辑词表和投影宽度。
+- **作者配合** 无需改动。新 Trie 格式的适配单列在 9.5。
+- **我们负责**
+  - 统一全量、紧凑和流式输入的 ID、有效位、有效数和同分规则，复用 `SelectionRequest` 和 `SelectionResult`。
+  - 每次只选一次，隐藏状态只投影一次，已有 logits 直接复用。不支持的过滤在写状态前拒绝。
+- [ ] **验收** [单个合法子节点用例](https://github.com/vllm-project/vllm-gr/pull/1253#issuecomment-8016920827)排除填充后由 token `101` 胜出，两个平台的分数在约定容差内。
 
-  **与 [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 做小范围协调。** 复用它[传入带 `HostRoots` 的 `SelectionRequest`](https://github.com/vllm-project/vllm-gr/blob/92038c893c0e05ac07d14e99a01cde8a39211e11/vllm_gr/platforms/npu/beam_runner.py#L440-L462)的做法，保留交错根表路由用例。T3 负责把调用接到绑定后的选择器。
+#### T1c 请求参数与结果交付
 
-  **新 Trie 格式单独集成。** [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 扩展到 3～6 个 token 的定长 Trie，[#1204](https://github.com/vllm-project/vllm-gr/pull/1204) 支持相应图回放。仅在合法子节点内归一化时，只有一个合法子节点的父路径会得到增量对数概率 0，可能改变不同父路径之间的胜负。我们另开集成 PR，让 Eager 和回放路径都与 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 的共享窗口规则一致。在两种表格式上复现[单个合法子节点的用例](https://github.com/vllm-project/vllm-gr/pull/1253#issuecomment-8016920827)，排除填充后应由 token `101` 胜出。首期仍按已有表深度验收。
-
-#### T1c 请求传输与结果交付
-
-- [ ] **在 [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 的会话路径上单独实现。** 基于 [#1231](https://github.com/vllm-project/vllm-gr/pull/1231) 已合入的 GR EngineCore，复用 [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 的[客户端提交、拒绝与清理逻辑](https://github.com/vllm-project/vllm-gr/blob/e10ce9bd0ef0e57e01d8400b98e2e9ddd703b9d5/vllm_gr/entrypoints/beam_search/client.py#L300-L455)。[#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 保留原结果格式。我们按第四节增加带版本的逐输入参数、代次校验和结果交付检查。已有会话持有准备好的缓冲区，Decode 读取映射。[#1126](https://github.com/vllm-project/vllm-gr/pull/1126) 草稿与已合入的引擎生命周期工作有重叠，本轮无需再改写调度器。
-- **小范围协调。** 仅在注册或清理会丢失规范化后的输入记录时，与 [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 协调保留该记录。[#1025](https://github.com/vllm-project/vllm-gr/pull/1025) 的 gRPC 候选宽度和 [#987](https://github.com/vllm-project/vllm-gr/pull/987) 的宽度继承仍归 Beam 参数处理。用 [#1178](https://github.com/vllm-project/vllm-gr/pull/1178) 对照 v2 传输兼容性，保留 [#1194](https://github.com/vllm-project/vllm-gr/pull/1194) 中用户 KV 的独立生命周期。
-- **验收。** 两份不同参数走离线、HTTP、gRPC 三个入口。缺省时保持 v2 编码，旧端不支持扩展时明确拒绝。验证只初始化一次、拆批、Prefill 换序、变宽、复制期间取消和槽位复用。三个入口都应保留末步排序和每条路径自己的原始模型分数。
+- **目标** 每个输入只传一次参数，离线、HTTP 和 gRPC 返回相同的路径顺序和原始分数。
+- **相关 PR**
+  - [#1231](https://github.com/vllm-project/vllm-gr/pull/1231) 提供 GR EngineCore 生命周期，覆盖 [#1126](https://github.com/vllm-project/vllm-gr/pull/1126) 草稿中重叠的部分。
+  - [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 由 [GR 客户端](https://github.com/vllm-project/vllm-gr/blob/e10ce9bd0ef0e57e01d8400b98e2e9ddd703b9d5/vllm_gr/entrypoints/beam_search/client.py#L300-L455)提交、中止和清理会话，保留原结果格式。
+  - [#1025](https://github.com/vllm-project/vllm-gr/pull/1025) 传递 gRPC 候选宽度。[#987](https://github.com/vllm-project/vllm-gr/pull/987) 处理宽度继承。
+  - [#1178](https://github.com/vllm-project/vllm-gr/pull/1178) 回放 v2 请求与结果。[#1194](https://github.com/vllm-project/vllm-gr/pull/1194) 管理用户 KV。
+- **作者配合** [#1238](https://github.com/vllm-project/vllm-gr/pull/1238) 若注册或清理时会丢失输入记录，请保留规范化后的记录。
+- **我们负责**
+  - 按第四节增加带版本的逐输入参数和代次检查。由现有会话持有缓冲区，Decode 只读映射。
+  - 无参数时保留 v2 编码，旧端不支持扩展时明确拒绝，用户 KV 独立释放。
+- [ ] **验收** 三个入口均用两份不同参数验证拆批、Prefill 换序、变宽、复制中取消和槽位复用。
 
 ### 9.3 T2 与 T3 后端接入
 
-以下编号按交付内容划分。每端都用第七节的真实入口验证，公共采样器只返回待执行决策，各后端管理历史、KV 和异步结果。
+#### T2-1 CUDA 采样接入
 
-#### T2 CUDA V2
+- **目标** 让 CUDA V2 的表约束分支调用 `sampler(ctx)`。
+- **相关 PR**
+  - [#955](https://github.com/vllm-project/vllm-gr/pull/955) 提供 CUDA 算子封装。
+  - [#1149](https://github.com/vllm-project/vllm-gr/pull/1149) 提供物理行归属。
+- **作者配合** 无需改动。
+- **我们负责**
+  - 加载时绑定 T1b 选择器，在 [`GPUBeamStageRunner.sample`](https://github.com/vllm-project/vllm-gr/blob/e4ac47261690a775144b6757352ad3a3ceab9816/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L937-L1075) 构造上下文。
+  - 流式隐藏状态接 `head.select`，已有投影接 `select_out_unchecked`。保留预分配输出检查和表版本。
+- [ ] **验收** 两条路径都保留 Prefill 行序、前缀命中、已计算 token 数和多 Trie 路由。
 
-- [ ] **T2-1 · 单独实现采样适配。** 在模型加载时绑定，在 [`GPUBeamStageRunner.sample`](https://github.com/vllm-project/vllm-gr/blob/e4ac47261690a775144b6757352ad3a3ceab9816/vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py#L937-L1075) 的表约束分支调用 `sampler(ctx)`。流式隐藏状态走 `head.select`，已有投影走 `select_out_unchecked`。保留预分配输出校验、表版本、Prefill 行序、前缀命中、已计算 token 数和多 Trie 路由。
-- [ ] **T2-2 · 协调 [#1019](https://github.com/vllm-project/vllm-gr/pull/1019)、[#960](https://github.com/vllm-project/vllm-gr/pull/960)，我们实现决策提交。** [#1019](https://github.com/vllm-project/vllm-gr/pull/1019) 将多请求更新合批，父节点采用请求内索引。[#960](https://github.com/vllm-project/vllm-gr/pull/960) 给固定宽度路径增加末步判断。两者合在一起时，将 `is_last_stage` 经 `BeamBatchSearchRunner.advance` 传到单请求更新和 `_advance_batched`，验证两条路径在末步都跳过后继 KV 重排。适配器校验决策并取得一次执行权，定宽、变宽均只初始化或推进一次。后端已经重排过的 KV 不再重排。末步按需用同一置换移动路径和分数，再打包 N 条。
-- [ ] **T2-3 · 验证现有优化路径。** 覆盖 K/V 合写与分写、重复父节点和独立的子路径写入。[#901](https://github.com/vllm-project/vllm-gr/pull/901)、[#692](https://github.com/vllm-project/vllm-gr/pull/692) 都探索直接写入下一块 KV 缓冲区，启用时记作一次重排。[#1020](https://github.com/vllm-project/vllm-gr/pull/1020) 的输入暂存和阶段控制保留原有事件顺序。普通生成、无约束选择和 [#1263](https://github.com/vllm-project/vllm-gr/pull/1263) 的 SID 阶段投影保留原路径。[#1276](https://github.com/vllm-project/vllm-gr/pull/1276) 和 [#1317](https://github.com/vllm-project/vllm-gr/pull/1317) 主要调整无约束算法与投影预算，各自独立推进。
+#### T2-2 CUDA 状态推进与末步重排
 
-#### T3 原生 Ascend
+- **目标** 每次调度只推进一次 Beam，末步跳过后继 KV 重排。
+- **相关 PR**
+  - [#1019](https://github.com/vllm-project/vllm-gr/pull/1019) 合批更新多个请求的 Beam 状态，使用请求内父索引。
+  - [#960](https://github.com/vllm-project/vllm-gr/pull/960) 对固定宽度末步和父索引未变化的步骤跳过多余 KV 重排。
+- **作者配合**
+  - [#1019](https://github.com/vllm-project/vllm-gr/pull/1019) 将 `is_last_stage` 传入 `_advance_batched`，补批处理末步用例。
+  - [#960](https://github.com/vllm-project/vllm-gr/pull/960) 在 `BeamBatchSearchRunner.advance` 将 `is_last_stage` 传给单请求更新，覆盖单请求末步。
+- **我们负责**
+  - 校验并取得决策执行权，适配定宽和变宽的初始化与推进。保留后端已完成的 KV 重排。
+  - 末步对 W 条路径、分数和历史做同一置换，再截取 N 条。
+- [ ] **验收** 单请求和合批末步均无后继 KV 重排，输出保持自定义顺序。
 
-- [ ] **T3-1 · 单独实现原生适配。** 在 [#1086](https://github.com/vllm-project/vllm-gr/pull/1086) 的原生后端基础上接入。[#1202](https://github.com/vllm-project/vllm-gr/pull/1202) 将 `gr/platform.py` 与 `backend/beam/{runner,constraints,projection}.py` 分开。GR 侧管理平台发现和绑定，设备后端管理张量布局和执行。在 [`AscendBeamExecution._sample_stage`](https://github.com/vllm-project/vllm-gr/blob/e4ac47261690a775144b6757352ad3a3ceab9816/vllm_gr/platforms/npu/beam_runner.py#L406-L485) 的表约束分支调用 `sampler(ctx)`。与 [#1202](https://github.com/vllm-project/vllm-gr/pull/1202) 协调文件移动，按实际合入路径实现。GPU 目录调整 [#1230](https://github.com/vllm-project/vllm-gr/issues/1230) 独立推进。
-- [ ] **T3-2 · 接入 T1b 选择器。** 按 [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 的请求形式将每个输入的根表路由展开到父节点行，只展开一次。全量和索引投影都满足 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 的计分规则及 [#1153](https://github.com/vllm-project/vllm-gr/pull/1153) 的词表边界，全局 ID 只恢复一次。验证交错 Trie、填充、温度、前缀命中和用户 KV，保留 SID 阶段及无约束路径。
-- [ ] **T3-3 · 复用算子加载，实现状态提交。** [#1288](https://github.com/vllm-project/vllm-gr/pull/1288) 在加载层把六个调用映射到 ops-rec，名称和参数顺序的转换留在该层。我们将公共决策接到普通推进或满足条件的加速推进。保留后端私有结果、局部父索引、分组前缀和以及后缀 KV 缓冲区切换。在 `_pack_terminal` 截取 N 条之前重排 W 条完整路径，异步复制结束后再释放。用符合条件的形状对照普通路径，再测一个不符合条件的形状，记录实际使用的算子库。
+#### T2-3 CUDA 兼容性验证
+
+- **目标** 现有 CUDA 优化和其他生成路径保持原行为。
+- **相关 PR**
+  - [#901](https://github.com/vllm-project/vllm-gr/pull/901)、[#692](https://github.com/vllm-project/vllm-gr/pull/692) 都把 KV 直接写入下一块 Decode 缓冲区。
+  - [#1020](https://github.com/vllm-project/vllm-gr/pull/1020) 用双缓冲异步暂存输入，融合阶段切换算子。
+  - [#1263](https://github.com/vllm-project/vllm-gr/pull/1263) 按 SID 阶段限制投影范围。
+  - [#1276](https://github.com/vllm-project/vllm-gr/pull/1276) 校准精确选择算法。[#1317](https://github.com/vllm-project/vllm-gr/pull/1317) 校准词表投影预算。
+- **作者配合** 无需改动。各优化独立推进。
+- **我们负责** 验证 K/V 合写与分写，直接写入下一缓冲区只计一次重排。核对前向与完成事件顺序。
+- [ ] **验收** 重复父节点的子路径能独立写入。普通生成、无约束选择和 SID 分阶段投影通过回归。
+
+#### T3-1 原生 Ascend 采样接入
+
+- **目标** 在原生 Ascend 的表约束分支调用与 CUDA 相同的采样器。
+- **相关 PR**
+  - [#1086](https://github.com/vllm-project/vllm-gr/pull/1086) 提供原生 Runner。
+  - [#1202](https://github.com/vllm-project/vllm-gr/pull/1202) 分离 GR 平台入口与 Beam 执行、约束和投影实现。
+- **作者配合** [#1202](https://github.com/vllm-project/vllm-gr/pull/1202) 若移动采样入口，请标明迁移后的对应位置。
+- **我们负责**
+  - 在 `gr/platform.py` 侧完成平台发现和绑定。张量布局和执行留在设备后端。
+  - 在目标分支的 [`AscendBeamExecution._sample_stage`](https://github.com/vllm-project/vllm-gr/blob/e4ac47261690a775144b6757352ad3a3ceab9816/vllm_gr/platforms/npu/beam_runner.py#L406-L485) 接入 `sampler(ctx)`。
+- [ ] **验收** 仅表约束分支进入共享采样器，保留取消、拒绝和待执行记录的归属。
+
+#### T3-2 Ascend 根表路由与计分
+
+- **目标** 把请求的根表映射到父节点行，并返回符合 T1b-3 的候选。
+- **相关 PR**
+  - [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 用带 `HostRoots` 的 [`SelectionRequest`](https://github.com/vllm-project/vllm-gr/blob/92038c893c0e05ac07d14e99a01cde8a39211e11/vllm_gr/platforms/npu/beam_runner.py#L440-L462) 复用原生选择器。
+  - [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 统一计分窗口。[#1153](https://github.com/vllm-project/vllm-gr/pull/1153) 限定有效词表。
+- **作者配合** [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 保留该请求形式，覆盖交错根表用例。
+- **我们负责** 接入 T1b 选择器。根表只展开一次，全量和索引投影都只恢复一次全局 ID。
+- [ ] **验收** 验证交错 Trie、填充、温度、前缀命中和用户 KV。SID 分阶段与无约束路径保持原行为。
+
+#### T3-3 Ascend 状态推进与算子切换
+
+- **目标** 普通路径和加速路径执行同一个决策，保持末步输出一致。
+- **相关 PR** [#1288](https://github.com/vllm-project/vllm-gr/pull/1288) 在加载层把六个算子调用映射到 ops-rec，处理名称和参数顺序。
+- **作者配合** 无需改动。算子库切换留在加载层。
+- **我们负责**
+  - 适配普通与加速推进，保留后端私有结果、局部父索引、分组前缀和及后缀 KV 缓冲区切换。
+  - 在 `_pack_terminal` 截取 N 条前重排 W 条，异步复制完成后再释放。
+- [ ] **验收** 用一个支持加速的形状对照普通路径，再测一个不支持的形状。记录实际算子库，切换时无需改模型规则。
 
 ### 9.4 本轮完成条件
 
-以下检查由 T1、T2、T3 共同负责。每个后端提交自己的设备结果，公共框架维护者汇总双方都支持的组合。
-
-| 检查 | 可复核的通过条件 |
-| --- | --- |
-| 换规则 | 同一份默认采样器和末步重排代码通过两个真实输出打包路径。替换规则不改 Runner，公共采样器不增加模型名或平台判断 |
-| Beam 结果 | 第六节标准用例取 `K = 3、W = 2、N = 1`，父行是 `[0, 0, 2, 2]`，来自同一父节点的子路径可以独立写 KV。A 返回 Y 和 −1.10，B 返回 X 和 −1.00。改用 `N = 2` 后，A 返回 Y、X，B 返回 X、Y。交换请求顺序，路径、原始分数、有效位与请求仍对应。xLLM 用另一个兼容形状对照普通路径 |
-| 异常与释放 | 注入重复消费、取得执行权前失败和可能写入后失败。分别验证只推进一次、写入前历史不变、可能写入后会话失效并排空。无重复 KV 重排、错误成功回执或部分结果。覆盖取消、重载和换表 |
-| 数值和性能 | 逐项比对 ID、有效数、父历史和输出顺序，记录 FP16、BF16 适用范围与分数容差。覆盖空候选、同分、有效数不足和非有限排序键。每端用同设备、配置、形状、精度和执行模式对照改造前基线，检查新增同步、重复投影及默认路径额外工作区 |
-
-验收记录附提交、命令、选中的实现、回退原因、时延波动和峰值显存。列明未支持、未运行和失败的组合。通过设备轨迹核对内核启动次数。可复现的时延或内存超预算时，暂缓默认启用。只用固定分数时，验收范围限于下游逻辑，跨端表约束算分对齐须使用包含 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 修复的版本。
+- **结果** 两端使用同一采样器和真实打包路径。固定分数可先验证状态推进，最终对照需包含 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 的计分修复。
+  - 第六节取 `K = 3`、`W = 2`，核对父行 `[0, 0, 2, 2]` 和子路径独立写入。
+  - `N = 1` 时 A 返回 Y（−1.10），B 返回 X（−1.00）。`N = 2` 时 A 返回 Y、X，B 返回 X、Y。交换输入顺序复测。
+  - xLLM 另选满足融合条件的形状对照普通路径。
+- **状态** 每次成功调度只提交一次，发布一份回执。
+  - 注入重复消费、取消、换表和重载。写入前失败要保留原历史，可能写入后失败要终止并排空会话。
+  - 检查重复 KV 重排、跨代次释放和部分成功。
+- **回归** 覆盖同分、空行、有效数不足、非有限排序键和支持的 FP16、BF16 组合。
+  - 核对 ID、掩码、计数、父历史、顺序与分数容差。按相同设备、形状、精度和模式对照基线。
+  - 附提交、命令、算子库、回退或跳过原因、时延分布、峰值显存和内核轨迹。新增同步、重复投影和工作区单独记录。稳定超预算时暂缓默认启用。
 
 ### 9.5 独立后续工作
 
-**Dense HSTU · 先做 Pooling 实验。** 参考 [#1146](https://github.com/vllm-project/vllm-gr/pull/1146)、[#1148](https://github.com/vllm-project/vllm-gr/pull/1148) 传递 `uid` 和 `candidate_num` 的方式，验证原生 Pooling 能否替代 `prompt_logprobs` 和生成占位符清理。按第六节先接收 A、B，再执行 B、A。核对全部 FP32 分数、候选原序、重复 ID、恰好完成一次及零新增 token。覆盖非法历史、候选数错误、缺失分数、预热和复制期间取消。若原生能力确有缺口，再决定是否增加 `process_output`。
+#### Trie 新格式计分
 
-**T4 · 整步 Decode 图。** 各端完成 T2 或 T3 后，参考 [#1204](https://github.com/vllm-project/vllm-gr/pull/1204) 的定长 Trie 回放，按 8.1 把前向、投影、选候选、推进 Beam 和必要的 KV 更新纳入 CUDA Graph 或 ACL Graph。连续执行同形状的“仅前向、整步、仅前向”，验收三次更新、三份成功回执、两次外层采样。覆盖同形状不同阶段、捕图失败、换表、布局变化、取消和回退，记录图覆盖率、启动成本、时延与显存。
+- **目标** 在 T1b-3 之后验证新格式，首期保留现有表深度。
+- **相关 PR** [#1203](https://github.com/vllm-project/vllm-gr/pull/1203) 支持 3～6 个 token 的定长 Trie。[#1204](https://github.com/vllm-project/vllm-gr/pull/1204) 按 SID 深度回放图。
+- **作者配合** 无新增要求。
+- **我们负责** 另开 PR 让 Eager 和回放都按 [#1253](https://github.com/vllm-project/vllm-gr/pull/1253) 的共享窗口计分，避免单个合法子节点被归一化为对数概率 0。
+- **验收** 两种格式在含填充的单子节点用例中都选出 `101`。
 
-**T5 · 请求内普通生成转 Beam。** T1a 后可开始设计。[#612](https://github.com/vllm-project/vllm-gr/pull/612) 让 CUDA 词表投影只在 Beam 阶段生效，[#1291](https://github.com/vllm-project/vllm-gr/pull/1291) 在 Ascend 思考结束后重新 Prefill。T5 需要单独修改调度逻辑，保留同一请求的 KV。先按 8.2 确定切换条件、组批、等待上限、预算、KV 交接和吞吐目标，再分别实现。验收一次准入、同一请求 ID、一次 Beam 初始化，只计算尚未缓存的后缀。拒绝的草稿不能触发切换，前端无需拼接或重提。验证不同切换长度、独立取消、槽位复用、等待时延和吞吐。
+#### HSTU 候选打分实验
 
-**其他模型和业务功能。** [#1266](https://github.com/vllm-project/vllm-gr/pull/1266)、[#1267](https://github.com/vllm-project/vllm-gr/pull/1267) 和 [#1287](https://github.com/vllm-project/vllm-gr/pull/1287) 提供 MiniOneRec 的使用示例、精度配置和平台接入。模型权重适配、业务精度评测、IID 采样 [#934](https://github.com/vllm-project/vllm-gr/pull/934)、混合模型状态 [#1188](https://github.com/vllm-project/vllm-gr/pull/1188) 与 [#1277](https://github.com/vllm-project/vllm-gr/pull/1277)、SID 排除、新内核及其他硬件迁移均独立推进，不作为首期合入条件。
+- **目标** 验证[原生 Pooling](https://github.com/vllm-project/vllm/blob/86057816a993ee69884bd171e6dc5def9497b5ac/vllm/v1/worker/gpu/pool/pooling_runner.py#L142-L169) 能否按输入顺序返回所有候选分数。
+- **相关 PR**
+  - [#1143](https://github.com/vllm-project/vllm-gr/pull/1143)、[#1144](https://github.com/vllm-project/vllm-gr/pull/1144) 提供注意力后端与模型。[#1146](https://github.com/vllm-project/vllm-gr/pull/1146)、[#1148](https://github.com/vllm-project/vllm-gr/pull/1148) 分别接入 CUDA 和原生 Ascend。
+  - [#1147](https://github.com/vllm-project/vllm-gr/pull/1147) 提供权重转换和离线示例。[#1152](https://github.com/vllm-project/vllm-gr/pull/1152) 提供指南。
+- **作者配合** 无需改动。
+- **我们负责** 传递 `uid` 和 `candidate_num`，验证能否替代[现有方案](https://github.com/vllm-project/vllm-gr/blob/4d5430754f32a691cd648253e732cacb01bdef92/vllm_gr/v1/core/sched/ranking_scheduler.py#L23-L74)的 `prompt_logprobs` 和占位 token 清理。有缺口再评估 `process_output`。
+- **验收** 按第六节先接收 A、B，再执行 B、A。保留重复 ID 和全部 FP32 分数，只完成一次，零新增 token。覆盖非法历史、缺失分数和复制中取消。
 
-*本文由 OpenAI Codex 协助整理和核对。CPU 示例同时演示首期行为和可选扩展。设备执行、图回放、传输兼容性和模型精度需要单独验证。*
+#### T4 整步 Decode 图
+
+- **目标** 各端完成 T2 或 T3 后，捕获从前向到状态提交的完整一步。
+- **相关 PR** [#1204](https://github.com/vllm-project/vllm-gr/pull/1204) 提供定长 Trie 图回放示例。
+- **作者配合** 无需改动。
+- **我们负责** 按 8.1 接入 CUDA Graph 或 ACL Graph，验证布局变化、换表、取消、捕图失败与回退。
+- **验收** 仅前向 → 整步 → 仅前向，共三次更新、三份回执、两次外层采样。记录覆盖率、启动开销、时延和显存。
+
+#### T5 普通生成转 Beam
+
+- **目标** T1a 后开始设计，同一请求只准入一次，切换时保留 ID 和 KV。
+- **相关 PR**
+  - [#612](https://github.com/vllm-project/vllm-gr/pull/612) 将 CUDA 词表投影限定在 Beam 阶段。
+  - [#1291](https://github.com/vllm-project/vllm-gr/pull/1291) 在 Ascend 思考结束后重新 Prefill。
+- **作者配合** 无需改动。
+- **我们负责** 按 8.2 单独实现调度切换、分批、等待上限和 KV 交接，只计算未缓存后缀。
+- **验收** 无需前端重提，Beam 只初始化一次。验证草稿被拒、独立取消、槽位复用、切换时延和吞吐。
+
+#### 独立推进的工作
+
+- **MiniOneRec** [#1266](https://github.com/vllm-project/vllm-gr/pull/1266) 提供精度评测，[#1267](https://github.com/vllm-project/vllm-gr/pull/1267) 设置 CUDA 精度默认值，[#1287](https://github.com/vllm-project/vllm-gr/pull/1287) 接入原生 Ascend。
+- **其他功能** [#934](https://github.com/vllm-project/vllm-gr/pull/934) 负责 IID 采样，[#1188](https://github.com/vllm-project/vllm-gr/pull/1188) 和 [#1277](https://github.com/vllm-project/vllm-gr/pull/1277) 负责混合模型支持。GPU 目录调整 [#1230](https://github.com/vllm-project/vllm-gr/issues/1230)、SID 排除、新内核与其他硬件迁移单独推进。
+
+*本文由 OpenAI Codex 协助整理。任务和验收项均为计划，设备结果另行验证。*
