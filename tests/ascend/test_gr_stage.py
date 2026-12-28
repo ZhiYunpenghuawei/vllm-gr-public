@@ -218,6 +218,7 @@ def test_platform_limits_and_eager_stage_receipts(
     assert platform.requires_beam_only
 
     calls = []
+    writes = []
     ops: Any = ModuleType("custom_ops_lib")
 
     def write(
@@ -230,6 +231,7 @@ def test_platform_limits_and_eager_stage_receipts(
     ) -> None:
         b, w, h, _, d = pool_k.shape
         pos = step.item() - 1
+        writes.append((pool_k, step, block_table))
         assert block_table.tolist() == list(range(b))
         pool_k[:, :, :, pos] = curr_k.reshape(b, w, h, d)
         pool_v[:, :, :, pos] = curr_v.reshape(b, w, h, d)
@@ -269,6 +271,7 @@ def test_platform_limits_and_eager_stage_receipts(
     _prepare_cpu_runner(runner)
     assert runner.execute_model(v.SchedulerOutput.make_empty()).req_ids == []
     cache = runner.kv_cache.caches["layer"]
+    runner.kv_cache.caches["other"] = torch.zeros_like(cache)
     impl = v.AscendAttentionImpl(2, 128, 128**-0.5, 1)
     decode_metadata = []
     decode_positions = []
@@ -287,9 +290,14 @@ def test_platform_limits_and_eager_stage_receipts(
             rows = len(tokens)
             q = torch.ones((rows, 2, 128), dtype=torch.float16)
             k = tokens.reshape(rows, 1, 1).expand(rows, 1, 128).to(torch.float16).contiguous()
-            impl.forward(
-                SimpleNamespace(layer_name="layer"), q, k, k, cache, metadata, torch.empty_like(q)
-            )
+            writes.clear()
+            for name, paged in runner.kv_cache.caches.items():
+                impl.forward(
+                    SimpleNamespace(layer_name=name), q, k, k, paged, metadata, torch.empty_like(q)
+                )
+                assert writes[-1][0] is metadata.suffix_caches[name][0]
+            (_, step, slots), (_, other_step, other_slots) = writes
+            assert step is other_step and slots is other_slots
         else:
             prefill_table.append(metadata.block_table)
             assert runner.beam_execution._decode_block_table is not None
@@ -337,7 +345,7 @@ def test_platform_limits_and_eager_stage_receipts(
             assert all(
                 len(row.token_ids) == 3 for item in terminal.output.items for row in item.sequences
             )
-    assert calls == [(4, 1, [[1], [2]], [3, 2]), (8, 2, [[1], [2]], [3, 2])]
+    assert calls == [(4, 1, [[1], [2]], [3, 2])] * 2 + [(8, 2, [[1], [2]], [3, 2])] * 2
     assert temperatures[0] is temperatures[1] is temperatures[2]
     assert decode_metadata[0].prefix_lens is decode_metadata[1].prefix_lens
     assert decode_metadata[0].block_table is decode_metadata[1].block_table

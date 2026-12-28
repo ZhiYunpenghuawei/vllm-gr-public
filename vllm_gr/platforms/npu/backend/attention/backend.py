@@ -97,26 +97,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         if isinstance(attn_metadata, BeamDecodeMetadata):
             from ..ops.xllm import xattention
 
-            suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
             result = xattention.xattention_decode(
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata.block_table,
-                attn_metadata.prefix_lens,
-                suffix_k,
-                suffix_v,
-                attn_metadata.decode_step,
-                self.scale,
-                **(
-                    {
-                        "step_tensor": attn_metadata.step_tensor,
-                        "beam_slots": attn_metadata.beam_slots,
-                    }
-                    if attn_metadata.step_tensor is not None
-                    else {}
-                ),
+                query, key, value, kv_cache, attn_metadata, layer.layer_name, self.scale
             )
             output.copy_(result)
             return output

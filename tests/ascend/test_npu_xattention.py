@@ -17,6 +17,7 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
+    from vllm_gr.platforms.npu.backend.attention.metadata import BeamDecodeMetadata
     from vllm_gr.platforms.npu.backend.beam.state import PackedSuffixKV
     from vllm_gr.platforms.npu.backend.ops.xllm.xattention import (
         is_available,
@@ -72,11 +73,8 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
             k.to(device),
             v.to(device),
             paged_device,
-            table_device,
-            lengths_device,
-            banks[0],
-            banks[1],
-            step,
+            BeamDecodeMetadata(table_device, lengths_device, bank.caches, step),
+            "layer",
             scale,
         ).cpu()
         for h, current in zip(cpu_history, (k, v)):
