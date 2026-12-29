@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -12,10 +11,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_gr.config import GRConfig
-from vllm_gr.config.models import DeploymentOptions
-from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV
-from vllm_gr.platforms.npu.ops.xllm_beam import (
+from vllm_ascend_native.beam.state import BeamState, PackedSuffixKV
+from vllm_ascend_native.ops.xllm.beam import (
     _can_reorder_first_slot,
     reorder_xllm_suffix,
     select_xllm_beams,
@@ -30,7 +27,7 @@ def device(monkeypatch: pytest.MonkeyPatch) -> torch.device:
     pytest.importorskip("torch_npu")
     from vllm import envs
 
-    from vllm_gr.platforms.npu.soc import is_a2_soc
+    from vllm_ascend_native.runtime.soc import is_a2_soc
 
     if not torch.npu.is_available() or not is_a2_soc(torch.npu.get_soc_version()):
         pytest.skip("Requires an Ascend A2 NPU")
@@ -38,22 +35,14 @@ def device(monkeypatch: pytest.MonkeyPatch) -> torch.device:
     return torch.device("npu:0")
 
 
-def _fixed_config() -> GRConfig:
-    return GRConfig(
-        beam_graph_enabled=True,
-        deployment=DeploymentOptions(beam_width=(128,) * 3, candidate_width=(128,) * 3),
-    )
-
-
 @pytest.mark.parametrize("offline_beam", [False, True])  # type: ignore[misc]
 def test_decode_warms_exact_bank_before_capture(
     device: torch.device, monkeypatch: pytest.MonkeyPatch, offline_beam: bool
 ) -> None:
-    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-    from vllm_gr.platforms.npu.ops import first_slot_kv
+    from vllm_ascend_native.graph.manager import AscendGraphManager
+    from vllm_ascend_native.ops.triton import first_slot_kv
 
     manager: Any = AscendGraphManager.__new__(AscendGraphManager)
-    manager.gr = _fixed_config()
     manager.offline_beam = offline_beam
     manager.device = device
     manager.steps = manager.cols = 2
@@ -84,7 +73,7 @@ def test_decode_warms_exact_bank_before_capture(
         launch.assert_not_called()
         return
     bank = manager.decode[(2, 128)].suffix_bank
-    warmup_first_slot_reorder(bank, manager.gr)
+    warmup_first_slot_reorder(bank)
     launch.assert_called_once()
     storage, prefix = launch.call_args.args
     assert storage is bank.storage
@@ -96,34 +85,17 @@ def test_decode_warms_exact_bank_before_capture(
 def test_only_successfully_warmed_banks_use_first_slot(
     device: torch.device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.platforms.npu.ops import first_slot_kv
+    from vllm_ascend_native.ops.triton import first_slot_kv
 
     bank = PackedSuffixKV(("a",), 2, 128, 8, 2, 128, device=device, dtype=torch.bfloat16)
-    gr = _fixed_config()
     launch = Mock(side_effect=RuntimeError("compile failed"))
     monkeypatch.setattr(first_slot_kv, "reorder_first_slot", launch)
     # Fresh eager banks have the same geometry, but no startup compile.
-    warmup_first_slot_reorder(bank, gr)
+    warmup_first_slot_reorder(bank)
     bank.configure_first_slot_reorder()
-    fixed = (128,) * 3
-    for cfg in (
-        replace(gr, beam_graph_enabled=False),
-        replace(gr, npu_xllm_beam_decision=False),
-        replace(gr, deployment=replace(gr.deployment, result_width=32)),
-        GRConfig(
-            beam_graph_enabled=True,
-            deployment=DeploymentOptions(beam_width=(128, 64, 128), candidate_width=fixed),
-        ),
-        GRConfig(
-            beam_graph_enabled=True,
-            deployment=DeploymentOptions(beam_width=fixed, candidate_width=(128, 4, 128)),
-        ),
-    ):
-        warmup_first_slot_reorder(bank, cfg)
-        assert not bank.first_slot_ready
     launch.assert_not_called()
     with pytest.raises(RuntimeError, match="compile failed"):
-        warmup_first_slot_reorder(bank, gr)
+        warmup_first_slot_reorder(bank)
     assert not bank.first_slot_ready
     assert not _can_reorder_first_slot(
         bank, torch.ones((2, 128), device=device, dtype=torch.int32), 0
@@ -181,7 +153,7 @@ def test_real_sparse_group_reorders_physical_parents(device: torch.device) -> No
     assert torch.equal(raw.cpu(), expected)
     raw.copy_(bits)
     bank.configure_first_slot_reorder()
-    warmup_first_slot_reorder(bank, _fixed_config())
+    warmup_first_slot_reorder(bank)
     assert torch.equal(raw.cpu(), bits)
     assert _can_reorder_first_slot(bank, prefix, 0)
     reorder_xllm_suffix(bank, parents, prefix, 0)
@@ -191,11 +163,11 @@ def test_real_sparse_group_reorders_physical_parents(device: torch.device) -> No
 def test_fast_path_preserves_distinct_second_slot_bits(
     device: torch.device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.platforms.npu.ops import first_slot_kv
+    from vllm_ascend_native.ops.triton import first_slot_kv
 
     bank = PackedSuffixKV(("a",), 1, 128, 8, 2, 128, device=device, dtype=torch.bfloat16)
     bank.configure_first_slot_reorder()
-    warmup_first_slot_reorder(bank, _fixed_config())
+    warmup_first_slot_reorder(bank)
     launch = Mock(wraps=first_slot_kv.reorder_first_slot)
     monkeypatch.setattr(first_slot_kv, "reorder_first_slot", launch)
 

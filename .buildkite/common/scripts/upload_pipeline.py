@@ -40,7 +40,7 @@ CUDA_PATHS = (
     b"vllm_gr/ops/cuda/",
     b"vllm_gr/platforms/cuda/",
 )
-NPU_PATHS = (b"vllm_gr/platforms/npu/", b"tools/npu/")
+NPU_PATHS = (b"vllm_gr/platforms/npu/", b"vllm_ascend_native/", b"tools/npu/")
 SHARED_PATHS = (
     b"vllm_gr/config/",
     b"vllm_gr/engine/",
@@ -158,7 +158,7 @@ SHADOW_PATHS = {
         b"tests/kernels/test_rec_constrained_topk_gpu.py",
     },
     "npu": {
-        b"vllm_gr/platforms/npu/ops/xattention.py",
+        b"vllm_ascend_native/ops/xllm/xattention.py",
         b"tests/ascend/test_npu_xattention.py",
         b"tests/ascend/test_npu_attention.py",
         b"tests/ascend/test_qkv_fusion.py",

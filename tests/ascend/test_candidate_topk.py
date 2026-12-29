@@ -7,7 +7,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
+from vllm_gr.platforms.npu.gr.beam.candidates import (
+    select_unconstrained_candidates,
+)
 
 
 def _reference(
@@ -133,7 +135,9 @@ def test_exact_candidates_onerec_vocab(rows: int, dtype: torch.dtype) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("NPU required")
-    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+    from vllm_ascend_native.ops.triton.candidate_topk import (
+        CandidateWorkspace,
+    )
 
     logits = (
         torch.randn((rows, 176384), generator=torch.Generator().manual_seed(23)).to(dtype).to("npu")
@@ -158,7 +162,9 @@ def test_candidate_workspace_reuses_bounded_storage_across_beam_shapes() -> None
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("NPU required")
-    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+    from vllm_ascend_native.ops.triton.candidate_topk import (
+        CandidateWorkspace,
+    )
 
     device = torch.device("npu")
     workspace = CandidateWorkspace(512, 176384, 128, device)
@@ -222,10 +228,10 @@ def test_candidate_workspace_follows_engine_decode_capacity(
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("NPU required")
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.beam_runner import beam_capacity
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
 
     gr = GRConfig(
         beam_max_width=4,
@@ -237,7 +243,9 @@ def test_candidate_workspace_follows_engine_decode_capacity(
     )
     batch, rows = beam_capacity(gr, scheduler)
     runner = AscendModelRunner(Mock(), torch.device("npu"))
-    runner.initialize_postprocessing_workspace(gr, 32, batch=batch, rows=rows)
+    runner.initialize_postprocessing_workspace(
+        32, batch=batch, rows=rows, width=4, candidates=candidate_capacity(gr), steps=steps
+    )
     candidates, beam = runner.candidate_workspace, runner.beam_workspace
     assert candidates is not None and beam is not None
     assert candidates.max_rows == expected_rows

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.input_batch import EagerInputBatch
+from vllm_ascend_native.worker.input_batch import EagerInputBatch
 from vllm_gr.platforms.npu.repeat_delta import (
     RepeatDeltas,
     _Delta,

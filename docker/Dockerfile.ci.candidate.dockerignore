@@ -12,6 +12,7 @@
 !tools/packaging/check_cuda_ci.py
 !requirements/
 !vllm_gr/
+!vllm_ascend_native/
 !benchmarks/open_one_rec/
 **/__pycache__/
 vllm_gr/_version.py

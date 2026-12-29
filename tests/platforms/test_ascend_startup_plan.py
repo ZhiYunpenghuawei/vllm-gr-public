@@ -18,12 +18,13 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker import startup_plan
 
+from vllm_ascend_native.worker import worker
+from vllm_ascend_native.worker.model_runner import AscendModelRunner
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
-from vllm_gr.platforms.npu import worker
-from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+from vllm_gr.platforms.npu.gr.graph import build_graph_manager
+from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 MIB = 1 << 20
@@ -110,12 +111,12 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         }
         runner.postprocessing_memory_bytes.return_value = 32
         runner.beam_execution.suffix_memory_bytes.return_value = 50 * MIB
-        graph = runner.graph_manager = AscendGraphManager(runner, gr, {})
+        graph = runner.graph_manager = build_graph_manager(runner, gr, {})
         graph._capture_graphs = Mock()
         runner.graph_reserved_bytes.side_effect = lambda: AscendModelRunner.graph_reserved_bytes(
             runner
         )
-        instance: Any = object.__new__(worker.AscendWorker)
+        instance: Any = object.__new__(AscendGRWorker)
         instance.vllm_config = config
         instance.cache_config = config.cache_config
         instance.parallel_config = config.parallel_config
@@ -318,6 +319,8 @@ def test_invalid_page_size_rejected(boot: Any) -> None:
 
 
 def test_prefill_capture_uses_group_order_and_workspace_lifetime(boot: Any) -> None:
+    from vllm_ascend_native.graph.manager import AscendGraphManager
+
     graph = boot().model_runner.graph_manager
     graph._capture_prefill = Mock()
     for _ in range(2):

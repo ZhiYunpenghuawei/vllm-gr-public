@@ -21,27 +21,29 @@ HUB_APIS = {
     "get_safetensors_metadata",
 }
 
-# Individual kernels outside ops/cuda/ that use device Triton.
+# Individual kernels outside vllm_gr/ops/cuda/ that use device Triton.
 TRITON_KERNELS = {
-    "platforms/npu/ops/beam_kernel.py",
-    "platforms/npu/ops/candidate_topk.py",
-    "platforms/npu/ops/catalog_mask.py",
-    "platforms/npu/ops/catalog_scoring.py",
-    "platforms/npu/ops/qkv_kernel.py",
-    "platforms/npu/ops/repeat_delta_kernel.py",
-    "v1/attention/backends/beam_prefix_kernels.py",
-    "v1/attention/backends/beam_short_suffix.py",
-    "v1/attention/backends/beam_short_suffix_fa2.py",
-    "v1/worker/cuda/beam_final_output.py",
-    "v1/worker/cuda/beam_search_runner.py",
+    "vllm_gr/platforms/npu/gr/beam/catalog_mask.py",
+    "vllm_gr/platforms/npu/gr/beam/catalog_scoring.py",
+    "vllm_gr/platforms/npu/ops/repeat_delta_kernel.py",
+    "vllm_gr/v1/attention/backends/beam_prefix_kernels.py",
+    "vllm_gr/v1/attention/backends/beam_short_suffix.py",
+    "vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py",
+    "vllm_gr/v1/worker/cuda/beam_final_output.py",
+    "vllm_gr/v1/worker/cuda/beam_search_runner.py",
+    "vllm_ascend_native/ops/triton/beam_kernel.py",
+    "vllm_ascend_native/ops/triton/candidate_topk.py",
+    "vllm_ascend_native/ops/triton/qkv_kernel.py",
 }
 
 
 def violation(module: str, name: str, path: str) -> str | None:
     root = module.partition(".")[0]
+    if root == "vllm_gr" and path.startswith("vllm_ascend_native/"):
+        return "Pass GR policy through the native execution interfaces."
     if root == "base64":
         return "Use pybase64 for runtime encoding and decoding."
-    if root == "triton" and path not in TRITON_KERNELS and not path.startswith("ops/cuda/"):
+    if root == "triton" and path not in TRITON_KERNELS and not path.startswith("vllm_gr/ops/cuda/"):
         return "Keep direct Triton imports in device kernels or use vllm.triton_utils."
     if root == "tilelang":
         return "Use vllm.tilelang_utils for platform-specific TileLang loading."
@@ -52,10 +54,12 @@ def violation(module: str, name: str, path: str) -> str | None:
 
 def check_file(path: Path) -> list[str]:
     path = Path(os.path.abspath(path))
-    package = Path.cwd() / "vllm_gr"
-    if not path.is_relative_to(package) or path.suffix != ".py":
+    repo = Path.cwd()
+    if path.suffix != ".py" or not path.is_relative_to(repo):
         return []
-    relative = path.relative_to(package).as_posix()
+    relative = path.relative_to(repo).as_posix()
+    if not relative.startswith(("vllm_gr/", "vllm_ascend_native/")):
+        return []
     try:
         tree = ast.parse(path.read_bytes(), filename=str(path))
     except (SyntaxError, ValueError, OSError) as exc:

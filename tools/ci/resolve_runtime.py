@@ -231,6 +231,8 @@ def source_digest(repo: Path) -> str:
         "vllm_gr/_env_check.py",
         "vllm_gr/platforms/compat.py",
         "vllm_gr/platforms/npu/runtime.py",
+        "vllm_gr/platforms/npu/gr/runtime.py",
+        "vllm_ascend_native/runtime/runtime.py",
         "docker/ascend/runtime-constraints.txt",
         "vllm_gr/version.py",
         "tools/ci/resolve_runtime.py",
@@ -347,7 +349,8 @@ def check_origin(
         # A native source build may be editable. Match its PEP 610 metadata.
         if npu and module == "vllm":
             dist = metadata.distribution(module.replace("_", "-"))
-            if any(Path(dist.locate_file("")).resolve().is_relative_to(p) for p in prefixes):
+            root = Path(str(dist.locate_file(""))).resolve()
+            if any(root.is_relative_to(p) for p in prefixes):
                 direct = json.loads(dist.read_text("direct_url.json") or "{}")
                 if (
                     direct.get("dir_info", {}).get("editable") is True
@@ -438,10 +441,13 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
             try:
                 if spec["device"] == "npu":
                     from vllm_gr.platforms import get_current_gr_platform
-                    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
+                    # The target checkout may predate the GR adapter package.
+                    legacy = repo / "vllm_gr/platforms/npu/gr_platform.py"
+                    layout = "gr_platform" if legacy.is_file() else "gr.platform"
+                    npu = importlib.import_module(f"vllm_gr.platforms.npu.{layout}")
                     integration = get_current_gr_platform()
-                    if not isinstance(integration, AscendGRPlatform):
+                    if not isinstance(integration, npu.AscendGRPlatform):
                         raise RuntimeError("Expected the independent GR NPU platform")
                     report["ascend"] = integration.check_environment()
                 else:

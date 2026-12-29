@@ -230,8 +230,8 @@ ordered token IDs and normalized constraint digest against the shared workload.
 Each batch size (1, 2 and 4) starts a fresh engine process because Ascend
 captures an exact Decode batch size. The driver sets `beam_batch_sizes` to
 that single batch size. The test requires the native
-`vllm_gr.platforms.npu.platform.AscendPlatform` and
-`vllm_gr.platforms.npu.model_runner.AscendModelRunner` on every worker, runs
+`vllm_ascend_native.platform.AscendPlatform` and
+`vllm_ascend_native.worker.model_runner.AscendModelRunner` on every worker, runs
 native Prefill and captures xLLM Decode at the requested batch size and beam
 width 128. Prefix caching and chunked prefill are disabled. After ten
 warmups, each case times twenty calls to the same offline Beam measurement
@@ -249,6 +249,11 @@ class to be the native Ascend ModelRunner V2, and the identities to match
 both the expected and observed replay counts against the workload. Each run's
 hardware label must match its device model and CANN version. A newer CANN
 version can reuse the baseline for the same device model.
+
+When reading a saved schema-2 reference, the gate also accepts the exact
+platform and runner pair recorded by either previous native V2 layout.
+Mixed identities fail. Live measurements and new candidates require the
+current pair above.
 
 #### Check for a regression
 

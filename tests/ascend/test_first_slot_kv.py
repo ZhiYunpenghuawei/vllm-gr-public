@@ -12,7 +12,7 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 def _device() -> torch.device:
     pytest.importorskip("torch_npu")
-    from vllm_gr.platforms.npu.soc import is_a2_soc
+    from vllm_ascend_native.runtime.soc import is_a2_soc
 
     if not torch.npu.is_available() or not is_a2_soc(torch.npu.get_soc_version()):
         pytest.skip("Requires an Ascend A2 NPU")
@@ -23,9 +23,8 @@ def test_first_slot_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     device = _device()
     from vllm import envs
 
-    from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
-    from vllm_gr.platforms.npu.ops.xllm_beam import (
+    from vllm_ascend_native.beam.state import PackedSuffixKV
+    from vllm_ascend_native.ops.xllm.beam import (
         _can_reorder_first_slot,
         warmup_first_slot_reorder,
     )
@@ -47,7 +46,7 @@ def test_first_slot_admission(monkeypatch: pytest.MonkeyPatch) -> None:
         assert not _can_reorder_first_slot(bank, prefix, 0)
         bank.configure_first_slot_reorder()
         assert not _can_reorder_first_slot(bank, prefix, 0)
-        warmup_first_slot_reorder(bank, GRConfig(beam_max_width=width, beam_graph_enabled=True))
+        warmup_first_slot_reorder(bank)
         assert _can_reorder_first_slot(bank, prefix, 0) is enabled
         assert not _can_reorder_first_slot(bank, prefix, 1)
         assert not _can_reorder_first_slot(bank, prefix.long(), 0)
@@ -65,7 +64,7 @@ def test_first_slot_declines_strided_bank(monkeypatch: pytest.MonkeyPatch) -> No
     device = _device()
     from vllm import envs
 
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+    from vllm_ascend_native.beam.state import PackedSuffixKV
 
     monkeypatch.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", False)
     bank = PackedSuffixKV(("layer",), 1, 128, 8, 2, 128, device=device, dtype=torch.bfloat16)
@@ -81,9 +80,8 @@ def test_first_slot_in_place_grouped_selection(batch: int, monkeypatch: pytest.M
     device = _device()
     from vllm import envs
 
-    from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
-    from vllm_gr.platforms.npu.ops.xllm_beam import (
+    from vllm_ascend_native.beam.state import PackedSuffixKV
+    from vllm_ascend_native.ops.xllm.beam import (
         _can_reorder_first_slot,
         reorder_xllm_suffix,
         warmup_first_slot_reorder,
@@ -93,7 +91,7 @@ def test_first_slot_in_place_grouped_selection(batch: int, monkeypatch: pytest.M
     layers = ("layer_0", "layer_1", "layer_2")
     bank = PackedSuffixKV(layers, batch, 128, 8, 2, 128, device=device, dtype=torch.bfloat16)
     bank.configure_first_slot_reorder()
-    warmup_first_slot_reorder(bank, GRConfig(beam_max_width=128, beam_graph_enabled=True))
+    warmup_first_slot_reorder(bank)
     address = bank.storage.data_ptr()
     rng = torch.Generator().manual_seed(935)
     bits = torch.randint(0, 0x7F80, bank.storage.shape, dtype=torch.int16, generator=rng)

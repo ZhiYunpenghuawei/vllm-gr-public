@@ -323,6 +323,45 @@ class TestRuntimeResolution(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "NPU runner image is not ready"):
                 runtime.resolve(self.repo, "npu")
 
+    def _runtime_modules(self, prefix: Path) -> dict[str, SimpleNamespace]:
+        modules = {
+            name: SimpleNamespace(__file__=str(prefix / name / "__init__.py"))
+            for name in ("vllm", "torch", "torch_npu", "triton")
+        }
+        modules["vllm_gr"] = SimpleNamespace(
+            __file__=str(self.repo / "vllm_gr/__init__.py"), __version__="0.29.0"
+        )
+        return modules
+
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_verify_legacy_npu_checkout(self) -> None:
+        npu = self.repo / "vllm_gr/platforms/npu"
+        npu.mkdir(parents=True)
+        (npu / "gr_platform.py").touch()
+        (npu / "runtime.py").touch()
+        packages = runtime.declarations(self.repo, "npu")
+        packages["vllm"] += "+empty"
+        packages["torch"] += "+cpu"
+        prefix = Path(sys.prefix).resolve()
+        modules = self._runtime_modules(prefix)
+        modules["torch"].version = SimpleNamespace(cuda=None)
+        modules["vllm"].__version__ = packages["vllm"]
+        integration = SimpleNamespace(check_environment=lambda: {})
+        modules["vllm_gr.platforms.npu.gr_platform"] = SimpleNamespace(
+            AscendGRPlatform=type(integration)
+        )
+        with (
+            patch.object(runtime, "inventory", return_value=packages),
+            patch("vllm_gr.platforms.get_current_gr_platform", return_value=integration),
+            patch.object(importlib.metadata, "distribution"),
+            patch.object(importlib, "import_module", side_effect=modules.__getitem__),
+        ):
+            spec = runtime.resolve(self.repo, "npu")
+            report = runtime.verify(self.repo, spec, prefix)
+            self.assertTrue(report["ok"], report["errors"])
+            (npu / "runtime.py").write_text("# updated\n")
+            self.assertNotEqual(spec["cache_key"], runtime.resolve(self.repo, "npu")["cache_key"])
+
     def test_verify_rejects_wrong_runtime_before_import(self) -> None:
         spec = runtime.resolve(self.repo, "cuda")
         with (
@@ -341,15 +380,9 @@ class TestRuntimeResolution(unittest.TestCase):
     def test_verify_checks_real_import_origins_and_platform(self) -> None:
         spec = runtime.resolve(self.repo, "cuda")
         prefix = Path(sys.prefix).resolve()
-        modules = {
-            name: SimpleNamespace(__file__=str(prefix / name / "__init__.py"))
-            for name in ("vllm", "torch", "triton")
-        }
+        modules = self._runtime_modules(prefix)
         modules["torch"].version = SimpleNamespace(cuda="13.0")
         modules["vllm"].__version__ = "0.29.0+cu130"
-        modules["vllm_gr"] = SimpleNamespace(
-            __file__=str(self.repo / "vllm_gr/__init__.py"), __version__="0.29.0"
-        )
         modules["vllm.platforms"] = SimpleNamespace(
             current_platform=SimpleNamespace(device_type="cuda")
         )

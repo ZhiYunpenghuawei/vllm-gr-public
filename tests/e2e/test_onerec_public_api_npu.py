@@ -329,7 +329,7 @@ def _onerec_setup(
     }
 
     if graph:
-        from vllm_gr.platforms.npu.ops import xattention
+        from vllm_ascend_native.ops.xllm import xattention
 
         if not xattention.is_available():
             raise RuntimeError("XAttention operators are required for the Ascend Beam graph test")

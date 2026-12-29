@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 @pytest.fixture  # type: ignore[misc]
 def graph_module() -> Any:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu import acl_graph
+    from vllm_ascend_native.graph import manager as acl_graph
 
     return acl_graph
 
@@ -28,7 +28,7 @@ def graph_module() -> Any:
 def test_repeat_prefill_rejects_revisited_graph_without_plans(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.platforms.npu import repeat_prefill
+    from vllm_ascend_native.graph import repeat_prefill
 
     manager = graph_module.AscendGraphManager.__new__(graph_module.AscendGraphManager)
     manager.runner = SimpleNamespace(
@@ -45,7 +45,8 @@ def test_repeat_prefill_rejects_revisited_graph_without_plans(
 
 
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
-    m = graph_module
+    from vllm_ascend_native.graph import prefill as m
+
     assert m.padded_tnd_lengths((0, 2, 5), (130, 127), 8) == ([2, 8], [130, 130])
     assert m.parse_bsnd_specs("8,2;16,4;8,2", (8, 16)) == ((8, 2), (16, 4))
     with pytest.raises(ValueError):
@@ -70,7 +71,9 @@ def test_decode_updates_stable_binding_and_miss(graph_module: Any) -> None:
         step_tensor=torch.ones(1, dtype=torch.int32),
         beam_slots=torch.zeros(1, dtype=torch.int32),
     )
-    entry = m.DecodeGraph(
+    from vllm_ascend_native.graph.decode import DecodeGraph
+
+    entry = DecodeGraph(
         torch.zeros(2, dtype=torch.long), torch.zeros(2, dtype=torch.long), target, bank
     )
 
@@ -248,8 +251,7 @@ def test_tnd_update_reuses_only_the_last_successful_binding(
 
 
 def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
-    from vllm_gr.user_kv import UserKVPrefillPlan
+    from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
 
     m = graph_module
     manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
@@ -278,7 +280,7 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
             torch.arange(query),
             torch.arange(prompt - query, prompt),
             metadata,
-            user_kv_prefill=AscendUserKVPrefill(UserKVPrefillPlan("reuse", 128), prompt),
+            user_kv_prefill=AscendUserKVPrefill(128, prompt, repeat=False),
         )
         if query == 5:
             assert result is None  # A larger padded capture is not a managed replay.
@@ -290,7 +292,7 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
 
     # A repeated populate must never fall through to the normal reuse graph.
     manager.repeat_routes = {}
-    repeated = AscendUserKVPrefill(UserKVPrefillPlan("populate", 128), 136)
+    repeated = AscendUserKVPrefill(128, 136, repeat=True)
     args = (torch.arange(8), torch.arange(128, 136), metadata)
     repeat = _prefill_entry(m, "TND")
     repeat.update = lambda *_: None
@@ -314,7 +316,7 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
         torch.arange(5),
         torch.arange(128, 133),
         metadata,
-        user_kv_prefill=AscendUserKVPrefill(repeated.plan, 133),
+        user_kv_prefill=AscendUserKVPrefill(128, 133, repeat=True),
     )
     assert result[:, 0].tolist() == list(range(5))
     assert repeat.slots[:5].tolist() == list(range(256, 261))
@@ -466,7 +468,9 @@ def _multi_batch_graph_manager(
         }
     )
     gr.write_to_vllm_config(config)
-    return m.AscendGraphManager(runner, gr, {})
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
+
+    return build_graph_manager(runner, gr, {})
 
 
 def test_cached_prefill_selects_only_bf16_prefix_hits_with_padding_overflow(
@@ -596,8 +600,7 @@ def test_cached_prefill_status_distinguishes_equal_totals(graph_module: Any) -> 
 
 
 def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
-    from vllm_gr.user_kv import UserKVPrefillPlan
+    from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
 
     m = graph_module
     manager = _multi_batch_graph_manager(
@@ -642,7 +645,7 @@ def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_modul
     assert replay((0, 3, 5), (131, 386)) is None
     assert replay((0, 2, 5), (258, 387)) is None
     assert replay((0, 2, 5), (2, 3)) is None
-    managed = AscendUserKVPrefill(UserKVPrefillPlan("reuse", 384), 387)
+    managed = AscendUserKVPrefill(384, 387, repeat=False)
     assert replay(*shape, user_kv_prefill=managed) is None
     table[1, -1] = 4
     slots[2:] -= 256
@@ -656,8 +659,7 @@ def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_modul
 
 
 def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
-    from vllm_gr.user_kv import UserKVPrefillPlan
+    from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -686,7 +688,7 @@ def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> No
     metadata = graph_module.AscendAttentionMetadata((0, 105), (1001,), table, positions.int(), mask)
 
     assert manager.replay(ids, positions, metadata) is entry.output
-    managed = AscendUserKVPrefill(UserKVPrefillPlan("reuse", 896), 1001)
+    managed = AscendUserKVPrefill(896, 1001, repeat=False)
     assert manager.replay(ids, positions, metadata, user_kv_prefill=managed) is None
     assert entry.graph.replay.call_count == manager.replays["BNSD"] == 1
     assert manager.misses == 1
@@ -775,7 +777,7 @@ def test_reload_checks_only_resident_prefixes(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     manager = _repeat_boundary_manager(graph_module, max_context=8704, max_blocks=8)
     manager.decode_shapes = ()
@@ -820,7 +822,7 @@ def test_reload_checks_only_resident_prefixes(
 def test_repeat_graph_cleanup_after_all_shapes(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
-    from vllm_gr.platforms.npu import repeat_prefill
+    from vllm_ascend_native.graph import repeat_prefill
 
     shapes = [[136, 8], [144, 16]] if outcome == "shared" else [[136, 8]]
     manager = _multi_batch_graph_manager(
@@ -907,9 +909,9 @@ def test_reload_keeps_startup_anchor_when_shorter_shape_qualifies(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu import repeat_prefill
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
-    from vllm_gr.platforms.npu.user_kv import supports_repeat_source
+    from vllm_ascend_native.graph import repeat_prefill
+    from vllm_ascend_native.graph.user_kv import supports_repeat_source
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -1001,7 +1003,7 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 ) -> None:
     from vllm.config import CompilationMode, CUDAGraphMode
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     manager = _multi_batch_graph_manager(graph_module)
     runner = manager.runner
@@ -1036,8 +1038,8 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 def test_piecewise_decode_positions_fit_short_context(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm_ascend_native.graph import piecewise as piecewise_graph
     from vllm_gr.models import qwen3
-    from vllm_gr.platforms.npu import piecewise_graph
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -1074,7 +1076,7 @@ def test_piecewise_decode_positions_fit_short_context(
 
 
 def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
+    from vllm_gr.platforms.npu.gr.user_kv import load_ascend_user_kv_graph_policy
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -1131,7 +1133,7 @@ def test_profile_counts_capture_once_and_restores_kv(
     if decode != "full":
         manager.decode_shapes = ()
     if decode == "piecewise":
-        from vllm_gr.platforms.npu import piecewise_graph
+        from vllm_ascend_native.graph import piecewise as piecewise_graph
 
         manager.piecewise_shape = (2, 4)
         manager.runner._forward_hidden = Mock()
@@ -1223,7 +1225,8 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     from vllm import envs
     from vllm.v1.worker import startup_plan
 
-    from vllm_gr.platforms.npu import worker
+    from vllm_ascend_native.worker import worker
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
 
     monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", True)
     monkeypatch.setattr(envs, "VLLM_CACHE_ROOT", str(tmp_path))
@@ -1236,7 +1239,7 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
 
     def boot(free: int = 800) -> Any:
-        w = object.__new__(worker.AscendWorker)
+        w = object.__new__(AscendGRWorker)
         manager = _multi_batch_graph_manager(graph_module, prefill=True)
         w.vllm_config = config = manager.runner.vllm_config
         config.compile_factors = lambda: {"additional": config.additional_config}

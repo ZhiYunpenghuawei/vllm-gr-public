@@ -1,12 +1,12 @@
 # Ascend Beam KV startup plans
 
-With `VLLM_ENABLE_STARTUP_PLAN=1`, the native Ascend Worker can reuse a
+With `VLLM_ENABLE_STARTUP_PLAN=1`, the Ascend GR worker can reuse a
 previously measured KV budget. vLLM owns the on-disk format, device and
 rank matching, and the free-memory check.
 
 ## Resolved plan
 
-After model load, the [Worker](../../../vllm_gr/platforms/npu/worker.py)
+After model load, the [GR worker](../../../vllm_gr/platforms/npu/gr/worker.py)
 adds the native backend identity, requested memory, runtime suffix
 reservation, postprocessing workspace size and resolved graph plan to
 vLLM's configuration fingerprint. This separates native plans from plans

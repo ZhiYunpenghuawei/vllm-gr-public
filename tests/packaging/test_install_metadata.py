@@ -363,7 +363,13 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     shutil.copytree(REPO_ROOT / "requirements", source / "requirements")
     (source / "vllm_gr").mkdir()
     (source / "vllm_gr" / "__init__.py").write_text("from ._version import __version__\n")
-    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/npu/runtime.py"):
+    for name in (
+        "vllm_gr/platforms/compat.py",
+        "vllm_gr/platforms/npu/gr/runtime.py",
+        "vllm_ascend_native/__init__.py",
+        "vllm_ascend_native/runtime/runtime.py",
+        "vllm_ascend_native/UPSTREAM.md",
+    ):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / name, target)
@@ -466,6 +472,8 @@ def test_sdist_wheel_metadata(
     wheel = next(wheel_dir.glob("*.whl"))
     assert BytesParser().parsebytes((extracted / "PKG-INFO").read_bytes())["Version"] == expected
     with zipfile.ZipFile(wheel) as wheel_archive:
+        assert "vllm_ascend_native/runtime/runtime.py" in wheel_archive.namelist()
+        assert "vllm_ascend_native/UPSTREAM.md" in wheel_archive.namelist()
         metadata_path = next(
             name for name in wheel_archive.namelist() if name.endswith("/METADATA")
         )
@@ -497,6 +505,20 @@ def test_sdist_wheel_metadata(
     assert not any(Requirement(req).name == "black" for req in requirements)
 
 
+def _prepare_wheel_smoke_source(source: Path) -> None:
+    # The smoke script checks files in both installed packages.
+    for package in ("vllm_gr", "vllm_ascend_native"):
+        shutil.copytree(
+            REPO_ROOT / package,
+            source / package,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
+        )
+    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
+        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    (source / "scripts").mkdir()
+
+
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
@@ -514,16 +536,8 @@ def test_wheel_smoke_for_implicit_sdist(
         with (source / "requirements/mlu.txt").open("a", encoding="utf-8") as requirements:
             requirements.write("\nvllm==0.34.0\n")
 
-    shutil.copytree(
-        REPO_ROOT / "vllm_gr",
-        source / "vllm_gr",
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
-    )
-    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
-        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    _prepare_wheel_smoke_source(source)
     # Build real artifacts with the test environment's build deps and no network.
-    (source / "scripts").mkdir()
     (source / "scripts/build_wheel.sh").write_text(
         '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
         'build_sdist("dist"); build_wheel("dist")\'\n'
@@ -573,15 +587,7 @@ def test_wheel_smoke_runs_without_resolvable_target(
     else:
         monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", env_target)
 
-    shutil.copytree(
-        REPO_ROOT / "vllm_gr",
-        source / "vllm_gr",
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
-    )
-    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
-        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
-    (source / "scripts").mkdir()
+    _prepare_wheel_smoke_source(source)
     (source / "scripts/build_wheel.sh").write_text(
         '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
         'build_sdist("dist"); build_wheel("dist")\'\n'
@@ -617,15 +623,7 @@ def test_wheel_smoke_rejects_stale_numpy_pin(
     monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "cpu")
     monkeypatch.setenv("PIP_NO_INDEX", "1")
 
-    shutil.copytree(
-        REPO_ROOT / "vllm_gr",
-        source / "vllm_gr",
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
-    )
-    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
-        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
-    (source / "scripts").mkdir()
+    _prepare_wheel_smoke_source(source)
     # Build the wheel with the declared pin, then mutate the source requirement
     # after the build so the smoke check sees a stale wheel.
     (source / "scripts/build_wheel.sh").write_text(

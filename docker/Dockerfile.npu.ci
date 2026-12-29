@@ -112,6 +112,7 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
+COPY vllm_ascend_native/ vllm_ascend_native/
 ARG PYPI_INDEX_URL
 RUN --mount=type=cache,target=/root/.cache/pip \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 bash /opt/pip-install.sh python3 -m pip install --no-build-isolation \

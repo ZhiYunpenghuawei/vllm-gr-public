@@ -30,14 +30,17 @@ def runtime_identity(worker: Any = None) -> dict[str, Any]:
     from vllm.platforms import current_platform
 
     dist = metadata.distribution("vllm-gr")
-    module = importlib.import_module("vllm_gr.platforms.npu")
-    package_file = "vllm_gr/platforms/npu/__init__.py"
-    plugin = {
-        "version": dist.version,
-        "import_file": str(Path(cast(str, module.__file__)).resolve()),
-        "distribution_file": str(cast(Path, dist.locate_file(package_file)).resolve()),
-        "has_package_file": package_file in (str(f) for f in dist.files or []),
-    }
+    files = {str(f) for f in dist.files or []}
+
+    def package_origin(name: str) -> dict[str, Any]:
+        module = importlib.import_module(name)
+        package_file = name.replace(".", "/") + "/__init__.py"
+        return {
+            "version": dist.version,
+            "import_file": str(Path(cast(str, module.__file__)).resolve()),
+            "distribution_file": str(cast(Path, dist.locate_file(package_file)).resolve()),
+            "has_package_file": package_file in files,
+        }
 
     try:
         metadata.distribution("vllm-ascend")
@@ -54,7 +57,8 @@ def runtime_identity(worker: Any = None) -> dict[str, Any]:
         "pid": os.getpid(),
         "process": multiprocessing.current_process().name,
         "interpreter": sys.executable,
-        "plugin": plugin,
+        "plugin": package_origin("vllm_gr.platforms.npu"),
+        "native": package_origin("vllm_ascend_native"),
         "platform": qualified_name(current_platform),
         "legacy_distribution": legacy_distribution,
         "legacy_modules": sorted(
@@ -97,7 +101,7 @@ class UserKVTraceExtension:
         def traced(*args: Any, **kwargs: Any) -> Any:
             admitted = kwargs.get("user_kv_prefill")
             if admitted is not None:
-                worker._user_kv_trace.append((admitted.plan.cached_tokens, admitted.prompt_tokens))
+                worker._user_kv_trace.append((admitted.cached_tokens, admitted.prompt_tokens))
             return worker._user_kv_original(*args, **kwargs)
 
         runner.execute_step = traced
@@ -186,22 +190,25 @@ def test_installed_onerec_gr_runtime(
     record_property("engine_core_worker_runtime", json.dumps(worker, sort_keys=True))
     assert worker["pid"] != driver["pid"]
     assert worker["process"] == "EngineCore"
-    assert worker["worker"] == "vllm_gr.platforms.npu.worker.AscendWorker"
-    assert worker["runner"] == "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+    assert worker["worker"] == "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
+    assert worker["runner"] == "vllm_ascend_native.worker.model_runner.AscendModelRunner"
     assert worker["device"].startswith("npu")
     assert worker["gr_bound"]
     assert worker["v2_model_runner_env"] == "1"
     for identity in (driver, worker):
-        assert identity["platform"].startswith("vllm_gr.platforms.npu.")
+        assert identity["platform"] in (
+            "vllm_ascend_native.platform.AscendPlatform",
+            "vllm_gr.platforms.npu.gr.platform.AscendGRPlatform",
+        )
         assert not identity["legacy_distribution"]
         assert not identity["legacy_modules"]
         assert not identity["legacy_libraries"]
-        # Verify an installed wheel, not an editable checkout or PYTHONPATH
-        # shadow. Both Driver and actual EngineCore/worker must see this file.
-        plugin = identity["plugin"]
-        assert plugin["has_package_file"]
-        assert plugin["import_file"] == plugin["distribution_file"]
-    assert worker["plugin"] == driver["plugin"]
+    for key in ("plugin", "native"):
+        for identity in (driver, worker):
+            package = identity[key]
+            assert package["has_package_file"]
+            assert package["import_file"] == package["distribution_file"]
+        assert worker[key] == driver[key]
 
 
 @pytest.mark.npu_test  # type: ignore[misc]

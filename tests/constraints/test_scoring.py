@@ -15,7 +15,7 @@ from vllm_gr.constraints.scoring import INVALID_LOGIT, score_selected_tokens
     "dtype", [torch.float16, torch.bfloat16, torch.float32]
 )
 def test_wide_cpu_scores_keep_the_fp64_winning_path(dtype: torch.dtype) -> None:
-    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+    from vllm_ascend_native.beam.state import BeamState, advance_beams
 
     # Each parent has one legal continuation. Losing part of the first row's
     # 151,935 small contributions makes its child incorrectly outrank 221.

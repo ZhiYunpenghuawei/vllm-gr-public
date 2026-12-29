@@ -13,25 +13,35 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm_ascend_native.beam.state import (
+    BeamState,
+    PackedSuffixKV,
+    advance_beams,
+)
+from vllm_ascend_native.ops.xllm import loader as xllm
+from vllm_ascend_native.ops.xllm.beam import (
+    reorder_xllm_suffix,
+    select_xllm_beams,
+    supports_xllm_beam,
+)
 from vllm_gr.config import GRConfig
 from vllm_gr.ops.onerec_decode import (
     _beam_search_group_torch,
     _beam_search_rec_final_select_torch,
     _select_unshared_kv_torch,
 )
-from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV, advance_beams
-from vllm_gr.platforms.npu.ops import xllm
-from vllm_gr.platforms.npu.ops.xllm_beam import (
-    reorder_xllm_suffix,
-    select_xllm_beams,
-    supports_xllm_beam,
-)
 
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_xllm_fixed_width_admission() -> None:
-    group = partial(supports_xllm_beam, GRConfig(), 4, is_last=False, suffix_shape=(8, 2, 128))
+    group = partial(
+        supports_xllm_beam,
+        GRConfig().npu_xllm_beam_decision,
+        4,
+        is_last=False,
+        suffix_shape=(8, 2, 128),
+    )
     assert group(128, 128, (128,) * 3, (128,) * 3, 128)
     assert not group(128, 64, None, None, 128)
     assert not group(128, 128, (128, 64, 128), None, 128)
@@ -61,7 +71,15 @@ def test_xllm_decode_stage_limits(
 ) -> None:
     gr = GRConfig(npu_xllm_beam_decision=enabled)
     use_xllm = partial(
-        supports_xllm_beam, gr, 1, width, width, None, None, width, suffix_shape=(heads, 5, 128)
+        supports_xllm_beam,
+        gr.npu_xllm_beam_decision,
+        1,
+        width,
+        width,
+        None,
+        None,
+        width,
+        suffix_shape=(heads, 5, 128),
     )
     assert use_xllm(is_last=False) is group
     assert use_xllm(is_last=True) is final

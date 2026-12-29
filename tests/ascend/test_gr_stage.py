@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -29,10 +31,14 @@ def native() -> SimpleNamespace:
     )
     from vllm.v1.request import Request
 
-    from vllm_gr.platforms.npu.attention import AscendAttentionImpl, BeamDecodeMetadata
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform, resolve_options
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.attention.backend import AscendAttentionImpl
+    from vllm_ascend_native.attention.metadata import BeamDecodeMetadata
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.gr import output
+    from vllm_gr.platforms.npu.gr.beam import provider
+    from vllm_gr.platforms.npu.gr.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.gr.config import resolve_options
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
     from vllm_gr.v1.beam.batch_contracts import (
         BEAM_BATCH_PROTOCOL_VERSION,
         BeamBatchItem,
@@ -68,8 +74,12 @@ def native() -> SimpleNamespace:
         GRRetireMetadata=GRRetireMetadata,
         AscendGRPlatform=AscendGRPlatform,
         resolve_options=resolve_options,
-        AscendBeamExecution=AscendBeamExecution,
-        AscendModelRunner=AscendModelRunner,
+        AscendBeamExecution=partial(AscendBeamExecution, output_handler=output),
+        AscendModelRunner=partial(
+            AscendModelRunner,
+            beam_provider=provider,
+            stage_adapter=AscendGRPlatform().get_stage_adapter(),
+        ),
         AscendAttentionImpl=AscendAttentionImpl,
         BeamDecodeMetadata=BeamDecodeMetadata,
     )
@@ -125,10 +135,14 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     from vllm.platforms.interface import Platform, PlatformEnum
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.worker.worker_base import WorkerBase
 
+    from vllm_ascend_native.platform import AscendPlatform
     from vllm_gr import platforms
     from vllm_gr.config import GRAttentionBackend, GRConfig
     from vllm_gr.platforms.errors import UnsupportedBackendError
+    from vllm_gr.platforms.interface import GRPlatform
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
 
     original = native.AscendGRPlatform.native_platform_type()
     for name in ("_current_gr_platform", "_native_platform", "_vendor_platform"):
@@ -146,7 +160,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     with pytest.raises(UnsupportedBackendError, match="No GR integration"):
         platforms.get_current_gr_platform()
     monkeypatch.setattr(vllm_platforms, "current_platform", original)
-    assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr_platform.AscendGRPlatform")
+    assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr.platform.AscendGRPlatform")
     config = SimpleNamespace(
         additional_config={},
         attention_config=SimpleNamespace(backend=None, backend_per_kind={}),
@@ -154,9 +168,55 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     GRConfig(beam_max_width=4, attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(
         config
     )
-    assert platforms.install_gr_platform_on_worker(config)
+
+    external = type(
+        "ExternalPlatform", (GRPlatform, AscendPlatform), {"native_platform_type": AscendPlatform}
+    )()
+    monkeypatch.setattr(WorkerBase, "__init__", lambda *args: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(platforms, "get_current_gr_platform", lambda: external)
+
+        def assert_rejected(
+            error: type[Exception] = RuntimeError, match: str = "stage adapter"
+        ) -> None:
+            with pytest.raises(error, match=match):
+                AscendGRWorker(cast(Any, config), 0, 0, "local")
+            assert vllm_platforms.current_platform is original
+            assert config.attention_config.backend is None
+            assert config.attention_config.backend_per_kind == {}
+
+        assert_rejected()
+        adapter = SimpleNamespace(initialize=Mock(), execute_model=Mock(), sample_tokens=Mock())
+        patch.setattr(external, "get_stage_adapter", lambda: adapter, raising=False)
+        assert_rejected()
+        adapter.graph_status = False
+        assert_rejected()
+
+        from vllm_ascend_native.worker.model_runner import StageAdapter
+        from vllm_gr.platforms.npu.gr import runner as gr_runner
+
+        partial = type(
+            "Partial",
+            (StageAdapter,),
+            {
+                name: staticmethod(getattr(gr_runner, name))
+                for name in ("initialize", "execute_model", "graph_status")
+            },
+        )
+        patch.setattr(external, "get_stage_adapter", partial)
+        assert_rejected(TypeError, "sample_tokens")
+        patch.setattr(external, "get_stage_adapter", lambda: partial)
+        assert_rejected(match="abstract")
+        concrete = type(
+            "Concrete", (partial,), {"sample_tokens": lambda self, runner, grammar_output: None}
+        )
+        patch.setattr(external, "get_stage_adapter", lambda: concrete)
+        assert_rejected(match="sample_tokens")
+
+    worker = AscendGRWorker(cast(Any, config), 0, 0, "local")
     selected = vllm_platforms.current_platform
     assert isinstance(selected, native.AscendGRPlatform)
+    assert worker._stage_adapter is selected.get_stage_adapter()
     assert platforms.get_vendor_platform() is original
     assert platforms.get_current_gr_platform() is selected
     assert config.attention_config.backend is AttentionBackendEnum.CUSTOM
@@ -165,7 +225,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     )
     with set_current_vllm_config(config):
         assert selected.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, selector) == (
-            "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+            "vllm_ascend_native.attention.backend.AscendAttentionBackend"
         )
         with pytest.raises(ValueError, match="non-causal attention not supported"):
             selected.get_attn_backend_cls(
@@ -199,13 +259,17 @@ def test_platform_limits_and_eager_stage_receipts(
         deployment=DeploymentOptions(prefill_graph_enabled=False),
     ).write_to_vllm_config(config)
     platform = v.AscendGRPlatform()
+    config.parallel_config = SimpleNamespace(
+        worker_cls="vllm_ascend_native.worker.worker.AscendWorker"
+    )
     platform.check_and_update_gr_config(config)
+    assert config.parallel_config.worker_cls == platform.get_gr_worker_cls()
     limits = platform.get_beam_limits(config)
     assert limits.runner_generation == "v2" and limits.max_decode_rows == 32
-    assert platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.worker.AscendWorker"
+    assert platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
     assert platform.default_use_v2_model_runner is True
     assert platform.beam_attention_backend_cls == (
-        "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+        "vllm_ascend_native.attention.backend.AscendAttentionBackend"
     )
     assert platform.requires_beam_only
 
@@ -250,7 +314,8 @@ def test_platform_limits_and_eager_stage_receipts(
     runner = v.AscendModelRunner(config, torch.device("cpu"))
     runner.model = torch.nn.Identity()
     monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
-    runner._initialize_gr()
+    runner.stage_adapter.initialize(runner)
+    assert runner.beam_execution.runner is runner
     assert runner.graph_manager is None
     assert runner.graph_reserved_bytes() == 0
     assert not runner.capture_startup_graphs()
@@ -258,6 +323,7 @@ def test_platform_limits_and_eager_stage_receipts(
     assert status["mode"] == "eager"
     assert status["full_dispatches"] == status["fallbacks"] == 0
     _prepare_cpu_runner(runner)
+    assert runner.execute_model(v.SchedulerOutput.make_empty()).req_ids == []
     cache = runner.kv_cache.caches["layer"]
     impl = v.AscendAttentionImpl(2, 128, 128**-0.5, 1)
     decode_metadata = []
@@ -376,7 +442,9 @@ class _LeaseTestBackend:
     def select_for_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
     ) -> ConstraintOutput:
-        from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
+        from vllm_gr.platforms.npu.gr.beam.candidates import (
+            select_unconstrained_candidates,
+        )
 
         assert not self.closed
         self.selected.append((metadata.current_step, trie_ids))
@@ -479,9 +547,36 @@ def _retirement(v: Any, session_id: str, generation: int, retire_id: int) -> Any
     return frame
 
 
+def test_replay_rejection_reports_failure_only_on_original_dispatch(
+    native: SimpleNamespace,
+) -> None:
+    from vllm_gr.v1.beam.dispatch import GRRetireResult
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    runner = native.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    _prepare_cpu_runner(runner)
+    runner.beam_execution = native.AscendBeamExecution(
+        runner, SimpleNamespace(beam_sid_stage_vocab=False), {}
+    )
+    runner.execute_step = Mock(side_effect=UserKVGraphReplayRejected("shape mismatch"))
+    for index, frame in enumerate(_stage_frames(native, ("batch", "member"), 7)):
+        runner.execute_model(frame)
+        result = runner.sample_tokens(None)
+        assert result.sampled_token_ids == [[], []]
+        receipt = result.gr_worker_results["batch"]
+        assert receipt.dispatch_id == index and receipt.finished and not receipt.resources_released
+        if index == 0:
+            failure = receipt.terminal_result.failure
+            assert failure.code == "user_kv_replay_rejected" and failure.message == "shape mismatch"
+        else:
+            assert receipt.terminal_result is None
+    runner.execute_step.assert_called_once()
+    retired = runner.execute_model(_retirement(native, "batch", 7, 13))
+    assert retired.gr_retire_result == GRRetireResult("batch", 7, 13, True)
+
+
 def _prepare_cpu_runner(runner: Any) -> None:
     runner._gr_ready = True
-    runner._gr_pending_stage_sample = False
     runner._weights_valid = True  # The fixture substitutes the loaded model.
     runner.synchronize = lambda: None
     cache = torch.zeros((2, 10, 128, 1, 128), dtype=torch.float16)
@@ -572,7 +667,7 @@ def test_online_constraint_reload_keeps_active_table_and_projection_until_retire
         wrapper.close()
 
 
-@pytest.mark.parametrize("failure_stage", ["execute", "sample"])  # type: ignore[misc]
+@pytest.mark.parametrize("failure_stage", ["execute", "execute_then_sample", "sample"])  # type: ignore[misc]
 def test_failed_first_stage_retires_held_constraint_version(
     native: SimpleNamespace, failure_stage: str
 ) -> None:
@@ -585,13 +680,13 @@ def test_failed_first_stage_retires_held_constraint_version(
     frames = _stage_frames(native, ("failed-batch", "failed-member"), 1)
     original_forward = runner._forward
     try:
-        if failure_stage == "execute":
+        if failure_stage != "sample":
 
             def failed_forward(*args: Any, **kwargs: Any) -> None:
                 raise RuntimeError("injected forward failure")
 
             runner._forward = failed_forward
-            with pytest.raises(RuntimeError, match="injected forward failure"):
+            with pytest.raises(RuntimeError, match="injected forward failure") as failed:
                 runner.execute_model(frames[0])
             runner._forward = original_forward
         else:
@@ -611,14 +706,19 @@ def test_failed_first_stage_retires_held_constraint_version(
         with pytest.raises((ValueError, RuntimeError)):
             runner.execute_model(stale)
         assert execution._active_backend is old and not old.closed
+        if failure_stage == "execute_then_sample":
+            with pytest.raises(RuntimeError, match="injected forward failure") as sampled:
+                runner.sample_tokens(None)
+            assert sampled.value is failed.value
+            with pytest.raises(RuntimeError, match="No pending"):
+                runner.sample_tokens(None)
 
         retire = _retirement(native, "failed-batch", 1, 5)
         assert runner.execute_model(retire).gr_retire_result.released
         assert old.closed and execution._active_version is None
         execution.assert_drained()
 
-        # A genuine retirement must also clear a pending execute/sample fault
-        # from the native runner, allowing the next session to run.
+        # A genuine retirement clears any pending fault before the next session.
         next_frames = _stage_frames(native, ("recovered-batch", "recovered-member"), 2)
         runner.execute_model(next_frames[0])
         runner.sample_tokens(None)
@@ -637,7 +737,7 @@ def test_failed_first_stage_retires_held_constraint_version(
 def test_terminal_packed_payload_keeps_exact_optional_fields(
     native: SimpleNamespace, include_scores: bool, include_parents: bool
 ) -> None:
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_ascend_native.beam.state import BeamState
 
     execution = native.AscendBeamExecution(
         SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}
@@ -653,7 +753,7 @@ def test_terminal_packed_payload_keeps_exact_optional_fields(
         beam_params=SimpleNamespace(ignore_stop_tokens=True, stop_token_ids=()),
         session_id="packed",
     )
-    from vllm_gr.platforms.npu.async_output import format_terminal
+    from vllm_gr.platforms.npu.gr.output import format_terminal
 
     packed, steps = execution._pack_terminal(metadata)
     terminal = format_terminal(packed, metadata, ("packed",), steps)
@@ -670,8 +770,8 @@ def test_terminal_packed_payload_keeps_exact_optional_fields(
 def test_terminal_stop_tokens_preserve_truncation_and_length_ranking(
     native: SimpleNamespace,
 ) -> None:
-    from vllm_gr.platforms.npu.async_output import format_terminal
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_ascend_native.beam.state import BeamState
+    from vllm_gr.platforms.npu.gr.output import format_terminal
 
     execution = native.AscendBeamExecution(
         SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}
@@ -741,6 +841,58 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
             native.resolve_options(config)
 
 
+@pytest.mark.parametrize("enabled", [True, False])  # type: ignore[misc]
+def test_beam_rejects_sid_mode_mismatch_before_workspace(
+    native: SimpleNamespace, enabled: bool
+) -> None:
+    from vllm_gr.config.models import ConstraintConfig, GRConfig
+
+    gr = GRConfig(
+        beam_max_width=4,
+        beam_worker_decision=True,
+        beam_sid_stage_vocab=enabled,
+        constraint=ConstraintConfig(),
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(vocab_size=5), get_vocab_size=lambda: 5, enforce_eager=True
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+    )
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    runner.initialize_postprocessing_workspace = Mock()
+    with pytest.raises(ValueError, match="sid_token_ids"):
+        runner.initialize_beam(
+            gr,
+            {"stage_lm_head": False},
+            output_handler=Mock(),
+            sid_token_ids=None if enabled else ([1], [2], [3]),
+        )
+    runner.initialize_postprocessing_workspace.assert_not_called()
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "groups",
+    [
+        ([0], [1]),
+        ([0], [], [1]),
+        ([True], [2], [3]),
+        ([1.5], [2], [3]),
+        ([-1], [1], [2]),
+        ([1, 0], [2], [3]),
+        ([1, 1], [2], [3]),
+        ([0], [1], [0]),
+    ],
+)
+def test_invalid_sid_groups_fail_before_device_allocation(
+    native: SimpleNamespace, groups: Any
+) -> None:
+    from vllm_gr.platforms.npu.gr.beam.projection import StageVocabulary
+
+    with pytest.raises(ValueError, match="SID"):
+        StageVocabulary.from_token_ids(groups, 4, "cpu")
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     "hf_vocab_size,unpadded_size,output_size",
     [(64, None, 128), (160, None, 128), (128, 96, 128), (128, 96, 96)],
@@ -748,6 +900,7 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
 @pytest.mark.parametrize("path", ["stage", "full", "fallback"])  # type: ignore[misc]
 def test_public_sid_stage_vocab_enables_native_selection(
     native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
     path: str,
     hf_vocab_size: int,
     unpadded_size: int | None,
@@ -761,7 +914,9 @@ def test_public_sid_stage_vocab_enables_native_selection(
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
     from vllm_gr.config.parser import gr_config_from_mapping
-    from vllm_gr.platforms.npu.candidates import select_sid_stage_candidates
+    from vllm_gr.platforms.npu.gr.beam.candidates import (
+        select_sid_stage_candidates,
+    )
 
     gr = gr_config_from_mapping(
         {
@@ -792,25 +947,37 @@ def test_public_sid_stage_vocab_enables_native_selection(
         model.compute_logits = lambda hidden: processor(head, hidden)
     else:
         model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(model)
-    options = native.resolve_options(config, model=model)
     compact = path == "stage"
-    assert options["stage_lm_head"] is compact
     last_id = logical_size - 1
     tokens = {"<s_a_0>": 2, "<s_b_0>": 4, "<s_b_1>": last_id, "<s_c_0>": 8}
-    tokenizer = SimpleNamespace(get_vocab=lambda: tokens)
-    runner = SimpleNamespace(
-        get_model=lambda: model,
-        vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(vocab_size=hf_vocab_size),
-                hf_text_config=text_config,
-                get_vocab_size=lambda: logical_size,
-            )
-        ),
-        device=torch.device("cpu"),
+    config.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(vocab_size=hf_vocab_size),
+        hf_text_config=text_config,
+        get_vocab_size=lambda: logical_size,
+        enforce_eager=True,
+        tokenizer="sid",
+        tokenizer_mode="auto",
+        tokenizer_revision="v1",
+        trust_remote_code=False,
     )
-    execution = native.AscendBeamExecution(runner, gr, options, tokenizer=tokenizer)
+    config.scheduler_config = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16)
+    tokenizer = Mock(return_value=SimpleNamespace(get_vocab=lambda: tokens))
+    monkeypatch.setattr("vllm.tokenizers.get_tokenizer", tokenizer)
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+
+    def initialize() -> Any:
+        runner = native.AscendModelRunner(config, torch.device("cpu"))
+        runner.model = model
+        runner.stage_adapter.initialize(runner)
+        return runner.beam_execution
+
+    execution = initialize()
+    tokenizer.assert_called_once_with(
+        "sid", tokenizer_mode="auto", trust_remote_code=False, revision="v1"
+    )
+    assert execution.stage_lm_head is compact
     vocab = execution.sid_vocab
+    assert vocab.stage_token_ids[1].tolist() == [4, last_id]
     hidden = torch.stack((torch.ones(128), -torch.ones(128)))
     full = model.compute_logits(hidden)
     assert full.shape == (2, output_size)
@@ -833,9 +1000,35 @@ def test_public_sid_stage_vocab_enables_native_selection(
             select_sid_stage_candidates(
                 torch.zeros(2, width), torch.ones(2), 3, 1, vocab, compact_logits=compact
             )
+    if logical_size < output_size and path != "fallback":
+        runner = native.AscendModelRunner(config, torch.device("cpu"))
+        runner.model = model
+        with pytest.raises(ValueError, match="invalid SID token ID"):
+            runner.initialize_beam(
+                gr,
+                {"stage_lm_head": compact},
+                output_handler=Mock(),
+                sid_token_ids=([2], [4, logical_size], [8]),
+            )
     tokens["<s_b_1>"] = logical_size
     with pytest.raises(ValueError, match="invalid token ID"):
-        native.AscendBeamExecution(runner, gr, options, tokenizer=tokenizer)
+        initialize()
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "extra, error",
+    [
+        ({}, "all three families"),
+        ({"<s_c_1>": 0}, "duplicate"),
+        ({"<s_c_1>": 2, "<s_c_01>": 3}, "duplicate"),
+        ({"<s_c_1>": 4}, "invalid token ID"),
+    ],
+)
+def test_invalid_sid_vocab(extra: dict[str, int], error: str) -> None:
+    from vllm_gr.platforms.npu.gr.sid_vocab import parse_sid_vocab
+
+    with pytest.raises(ValueError, match=error):
+        parse_sid_vocab({"<s_a_0>": 0, "<s_b_0>": 1, **extra}, 4)
 
 
 @pytest.mark.parametrize("backend", ["auto", "platform", "cpu", "cuda"])  # type: ignore[misc]
@@ -870,7 +1063,7 @@ def test_native_constraint_backend_admission(native: SimpleNamespace, backend: s
 def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNamespace) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.beam_runner import beam_capacity
+    from vllm_gr.platforms.npu.gr.options import beam_capacity
 
     scheduler = SimpleNamespace(max_num_seqs=8, max_num_active_seqs=8, max_num_batched_tokens=1024)
     assert beam_capacity(GRConfig(beam_max_width=32), scheduler) == (4, 128)
@@ -888,10 +1081,10 @@ def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNam
 def test_startup_suffix_budget_covers_eager_decode_fallback(
     native: SimpleNamespace, capture: bool
 ) -> None:
+    from vllm_ascend_native.beam.state import PackedSuffixKV
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
 
     widths = (127, 127, 128)
     gr = GRConfig(
@@ -927,7 +1120,7 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
     )
     table = SimpleNamespace(info=SimpleNamespace(max_top_k=128))
     execution = native.AscendBeamExecution(runner, gr, {}, table)
-    graph = runner.graph_manager = AscendGraphManager(runner, gr, {})
+    graph = runner.graph_manager = build_graph_manager(runner, gr, {})
     assert not graph.decode
     assert graph.decode_shapes == (((4, 128),) if capture else ())
     # Startup reserves runtime buffers before the graph manager allocates any bank.
@@ -1053,7 +1246,7 @@ def test_native_unconstrained_horizon(native: SimpleNamespace) -> None:
 def test_warmup_uses_configured_candidate_schedule_and_generation_capacity() -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops.warmup import _warmup_shapes
+    from vllm_gr.platforms.npu.gr.beam.warmup import _warmup_shapes
 
     scheduler = SimpleNamespace(max_num_batched_tokens=512, max_num_seqs=1)
     workspace = SimpleNamespace(max_batch_size=1)
@@ -1072,7 +1265,7 @@ def test_warmup_uses_configured_candidate_schedule_and_generation_capacity() -> 
 def test_warmup_preserves_growing_beam_schedule_under_row_budget() -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops.warmup import _warmup_shape, _warmup_shapes
+    from vllm_gr.platforms.npu.gr.beam.warmup import _warmup_shape, _warmup_shapes
 
     widths, candidates = (32, 128, 64), (32, 64, 64)
     gr = GRConfig(deployment=DeploymentOptions(beam_width=widths, candidate_width=candidates))
@@ -1093,7 +1286,7 @@ def test_warmup_preserves_growing_beam_schedule_under_row_budget() -> None:
 
 
 def test_xllm_loader_preloads_only_if_binding_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu.ops import xllm
+    from vllm_ascend_native.ops.xllm import loader as xllm
 
     binding = ModuleType("custom_ops_lib")
     binding.x_attention = lambda: None  # type: ignore[attr-defined]
@@ -1125,7 +1318,7 @@ def test_postprocessing_warmup_uses_admitted_shapes(
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.gr.beam import warmup
 
     gr = GRConfig(
         beam_max_width=width,
@@ -1167,10 +1360,10 @@ def test_check_env_accepts_native_npu(
     import vllm.platforms
     import vllm.triton_utils.importing
 
+    from vllm_ascend_native.platform import AscendPlatform
     from vllm_gr import platforms
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
     from vllm_gr.platforms.compat import SUPPORTED_TRITON_ASCEND_VERSION
-    from vllm_gr.platforms.npu.platform import AscendPlatform
 
     monkeypatch.setattr(vllm.platforms, "current_platform", AscendPlatform())
     integration = native.AscendGRPlatform()
@@ -1241,7 +1434,7 @@ def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatc
     """A missing-binding probe must not see an installed or cached binding."""
     import sys
 
-    from vllm_gr.platforms.npu.ops import xllm
+    from vllm_ascend_native.ops.xllm import loader as xllm
 
     monkeypatch.setitem(sys.modules, "custom_ops_lib", None)
     monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)

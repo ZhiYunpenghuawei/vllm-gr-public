@@ -35,12 +35,12 @@ def _check_dense_layer_registration() -> None:
     from vllm import ir
     from vllm.model_executor.custom_op import op_registry_oot
 
-    from vllm_gr.platforms.npu.ops import register_model_ops
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_ascend_native.ops import register_model_ops
+    from vllm_ascend_native.platform import AscendPlatform
 
-    register_model_ops("qwen3")
+    register_model_ops(unquantized_moe=False)
     AscendPlatform.import_ir_kernels()
-    from vllm_gr.platforms.npu.ops import layers
+    from vllm_ascend_native.ops import layers
 
     priority = AscendPlatform.get_default_ir_op_priority(None)
     assert priority.rms_norm == priority.fused_add_rms_norm == [layers.IR_PROVIDER, "native"]
@@ -51,6 +51,9 @@ def _check_dense_layer_registration() -> None:
     )
     assert op_registry_oot["SiluAndMul"] is layers.AscendSiluAndMul
     assert op_registry_oot["RotaryEmbedding"] is layers.AscendRotaryEmbedding
+    assert "UnquantizedFusedMoEMethod" not in op_registry_oot
+    register_model_ops(unquantized_moe=True)
+    assert op_registry_oot["UnquantizedFusedMoEMethod"].__module__ == "vllm_ascend_native.ops.moe"
 
     x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
     weight = SimpleNamespace(dtype=torch.bfloat16)
@@ -90,7 +93,7 @@ def test_dense_layers_against_cpu_reference(dtype: torch.dtype) -> None:
     import torch_npu  # noqa: F401
     from vllm import ir
 
-    from vllm_gr.platforms.npu.ops import layers
+    from vllm_ascend_native.ops import layers
 
     if not torch.npu.is_available():
         pytest.skip("Ascend device is required")

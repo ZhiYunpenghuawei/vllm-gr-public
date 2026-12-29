@@ -54,22 +54,30 @@ def load():
     assert check(tmp_path, text, "tests/test_inputs.py") == 0
 
 
+def test_native_ascend_rejects_reverse_dependencies(tmp_path: Path) -> None:
+    path = "vllm_ascend_native/worker/worker.py"
+    assert check(tmp_path, "if TYPE_CHECKING:\n    from vllm_gr.config import GRConfig", path) == 1
+    assert check(tmp_path, "import vllm_gr as gr", path) == 1
+    assert check(tmp_path, "from vllm_ascend_native import platform", path) == 0
+    assert check(tmp_path, "import vllm_ascend_native") == 0
+
+
 def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
     text = "import triton\nimport triton.language as tl"
-    for kernel in (
-        "ops/cuda/op.py",
-        "platforms/npu/ops/beam_kernel.py",
-        "platforms/npu/ops/candidate_topk.py",
-        "platforms/npu/ops/catalog_scoring.py",
-        "platforms/npu/ops/qkv_kernel.py",
-        "platforms/npu/ops/repeat_delta_kernel.py",
-        "v1/worker/cuda/beam_final_output.py",
+    for filename in (
+        "vllm_gr/ops/cuda/op.py",
+        "vllm_gr/platforms/npu/gr/beam/catalog_scoring.py",
+        "vllm_gr/platforms/npu/ops/repeat_delta_kernel.py",
+        "vllm_gr/v1/worker/cuda/beam_final_output.py",
+        "vllm_ascend_native/ops/triton/beam_kernel.py",
+        "vllm_ascend_native/ops/triton/candidate_topk.py",
+        "vllm_ascend_native/ops/triton/qkv_kernel.py",
     ):
-        filename = f"vllm_gr/{kernel}"
         assert check(tmp_path, text, filename) == 0
         assert check(tmp_path, "from base64 import b64encode", filename) == 1
     assert check(tmp_path, text, "vllm_gr/ops/cuda_other/op.py") == 1
     assert check(tmp_path, text, "vllm_gr/platforms/npu/ops/other.py") == 1
+    assert check(tmp_path, text, "vllm_ascend_native/ops/triton/other.py") == 1
     assert check(tmp_path, "from triton import jit", "vllm_gr/v1/worker/cuda/other.py") == 1
 
 

@@ -286,7 +286,7 @@ def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | No
 def test_score_trace_snapshots_valid_beams_before_decode() -> None:
     import torch
 
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_ascend_native.beam.state import BeamState
     from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 
     def decode(frame: Any) -> None:

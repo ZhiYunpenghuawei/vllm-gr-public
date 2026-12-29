@@ -37,8 +37,8 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     from tests.e2e.run_offline_benchmark_npu import observe_prefix_cache
+    from vllm_ascend_native.ops.xllm import beam as xllm_beam
     from vllm_gr import GRLLM
-    from vllm_gr.platforms.npu.ops import xllm_beam
     from vllm_gr.sampling_params import BeamSearchParams
 
     # Exercise startup warmup and real workspace allocation before the first Prefill.
@@ -205,20 +205,24 @@ def _run_onerec_gr_beam(
     from vllm.v1.outputs import AsyncModelRunnerOutput
     from vllm.v1.request import Request
 
+    from vllm_ascend_native.ops.triton.beam_kernel import (
+        BeamAdvanceWorkspace,
+    )
+    from vllm_ascend_native.ops.xllm.xattention import is_available
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
     from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
     from vllm_gr.constraints.json_compiler import compile_relations_json
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
-    from vllm_gr.platforms.npu.beam_runner import (
+    from vllm_gr.platforms.npu.gr import output as gr_output
+    from vllm_gr.platforms.npu.gr import runner as gr_runner
+    from vllm_gr.platforms.npu.gr.beam.constraints import AscendConstraintBackend
+    from vllm_gr.platforms.npu.gr.beam.runner import (
         AscendBeamExecution,
         prepare_constraint_backend,
     )
-    from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
-    from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
-    from vllm_gr.platforms.npu.ops.warmup import validate_constraint_activation
-    from vllm_gr.platforms.npu.ops.xattention import is_available
-    from vllm_gr.platforms.npu.worker import AscendWorker
+    from vllm_gr.platforms.npu.gr.beam.warmup import validate_constraint_activation
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
     from vllm_gr.v1.beam.batch_contracts import (
         BEAM_BATCH_PROTOCOL_VERSION,
         BeamBatchItem,
@@ -259,7 +263,7 @@ def _run_onerec_gr_beam(
         prefix_caching_hash_algo="sha256_cbor",
         gpu_memory_utilization=0.5,
     ).create_engine_config()
-    worker = AscendWorker(
+    worker = AscendGRWorker(
         config, 0, 0, get_distributed_init_method("127.0.0.1", get_open_port()), True
     )
     backend = None
@@ -267,9 +271,10 @@ def _run_onerec_gr_beam(
         worker.init_device()
         worker.load_model()
         runner = worker.model_runner
+        runner.stage_adapter = gr_runner
         runner.beam_workspace = BeamAdvanceWorkspace(2, 32, 32, 3, runner.device)
         if capture_graph or capture_piecewise:
-            from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+            from vllm_gr.platforms.npu.gr.graph import build_graph_manager
 
             gr = GRConfig(
                 beam_max_width=32,
@@ -285,7 +290,7 @@ def _run_onerec_gr_beam(
                 ),
             )
             gr.write_to_vllm_config(config)
-            runner.graph_manager = AscendGraphManager(runner, gr, {})
+            runner.graph_manager = build_graph_manager(runner, gr, {})
             if capture_piecewise:
                 assert config.compilation_config.is_attention_compiled_piecewise()
                 assert runner.graph_manager.piecewise_shape == (2, 32)
@@ -428,10 +433,13 @@ def _run_onerec_gr_beam(
             constrained = mode.startswith("multi-trie")
             opts = {"stage_lm_head": stage_lm_head} if constrained else {}
             runner.beam_execution = AscendBeamExecution(
-                runner, GRConfig.from_vllm_config(config), opts, backend if constrained else None
+                runner,
+                GRConfig.from_vllm_config(config),
+                opts,
+                backend if constrained else None,
+                output_handler=gr_output,
             )
             runner._gr_ready = True
-            runner._gr_pending_stage_sample = False
             ids = (f"{mode}-0", f"{mode}-1")
             p = BeamBatchParams(
                 beam_width=32,
@@ -587,9 +595,9 @@ def _run_onerec_gr_beam(
                 assert old_version not in backend.tables
             for req in requests:
                 mgr.free(req)
+            assert runner.beam_execution.pending_stage_sample is False
             runner.beam_execution.close()
             runner.beam_execution = None
-            assert runner._gr_pending_stage_sample is False
             runner._gr_ready = False
 
         graph_status = runner.graph_status()
@@ -598,7 +606,7 @@ def _run_onerec_gr_beam(
         if compile_model:
             assert (
                 config.compilation_config.backend
-                == "vllm_gr.platforms.npu.compilation.AscendCompiler"
+                == "vllm_ascend_native.compilation.compiler.AscendCompiler"
             )
             assert graphs_seen > 0 and backend_calls > 0
         else:

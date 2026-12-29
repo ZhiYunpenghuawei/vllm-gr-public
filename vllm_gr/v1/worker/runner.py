@@ -69,7 +69,6 @@ def initialize_gr_attention(runner: Any) -> None:
             )
     runner._gr_loaded_config = gr
     runner._gr_attention_layers = tuple(layers)
-    runner._gr_pending_stage_sample = False
     runner._gr_ready = True
 
 
@@ -89,6 +88,7 @@ def load_gr_model(original, *, close_runtime=None):
             if GRConfig.from_vllm_config(self.vllm_config) != expected_gr:
                 raise RuntimeError("GR configuration changed while loading the model")
             initialize_gr_attention(self)
+            self._gr_pending_stage_sample = False
             return result
         except BaseException:
             from vllm_gr.v1.worker.model_runner_patch import close_constraint_backend

@@ -41,7 +41,7 @@ def test_native_weight_reload_refreshes_after_success(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events, beam)
@@ -73,7 +73,7 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -126,7 +126,7 @@ def test_reload_preserves_repeat_prefill_routes(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -163,7 +163,7 @@ def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -187,7 +187,7 @@ def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
 def test_projection_refresh_failure_leaves_runner_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -207,7 +207,7 @@ def test_projection_refresh_failure_leaves_runner_invalid(monkeypatch: pytest.Mo
 def test_active_beam_rejected_before_weight_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -229,7 +229,7 @@ def test_graph_reload_retires_old_graph_before_mutation_and_recaptures(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -247,7 +247,7 @@ def test_graph_reload_reuses_only_stable_parameter_storage(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)

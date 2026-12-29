@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -318,10 +319,14 @@ def install() -> None:
         _install_legacy_decision_probe()
     else:
         if npu_platform_plugin():
-            from vllm_gr.platforms.npu import beam_runner
-            from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+            # Stale __pycache__ directories can make backend a namespace package.
+            if find_spec("vllm_gr.platforms.npu.beam_runner") is not None:
+                from vllm_gr.platforms.npu import beam_runner, model_runner
+            else:
+                from vllm_ascend_native.worker import model_runner
+                from vllm_gr.platforms.npu.gr.beam import runner as beam_runner
 
-            runner_classes.append(AscendModelRunner)
+            runner_classes.append(model_runner.AscendModelRunner)
             for name in ("select_xllm_beams", "advance_beams"):
                 decision = _timed(
                     "beam_worker_decision", getattr(beam_runner, name), require_scope="beam_sample"

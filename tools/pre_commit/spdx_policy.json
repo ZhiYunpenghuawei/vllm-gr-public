@@ -30,7 +30,14 @@
       ],
       "source": "https://github.com/lightseekorg/smg"
     },
-    "vllm_gr/platforms/npu/ops/qkv_kernel.py": {
+    "vllm_ascend_native/device/hardware.py": {
+      "license": "Apache-2.0",
+      "copyrights": [
+        "Copyright contributors to the vLLM project"
+      ],
+      "source": "https://github.com/vllm-project/vllm-ascend/blob/01e7e64db6bb6b55723530edd54c6e073999845b/vllm_ascend/device/hardware.py"
+    },
+    "vllm_ascend_native/ops/triton/qkv_kernel.py": {
       "license": "Apache-2.0",
       "copyrights": [
         "Copyright contributors to the vLLM-GR project",

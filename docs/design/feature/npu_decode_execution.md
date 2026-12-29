@@ -42,7 +42,7 @@ copies the result back to the original bank so its address stays stable.
 If the width changes, it gathers directly into a bank sized for the new width.
 
 On [eligible intermediate steps](../../configuration/README.md#xllm-fixed-width-beam-decision),
-[`beam_search_group`](../../../vllm_gr/platforms/npu/ops/xllm_beam.py)
+[`beam_search_group`](../../../vllm_ascend_native/ops/xllm/beam.py)
 groups winners by parent. The runner subtracts each request's row offset
 from both parent indices and cumulative child counts. Two winners with the
 same parent inherit the same history and can append distinct tokens on the
@@ -54,13 +54,13 @@ the physical parent for each beam. It gathers slot zero in place and leaves
 the second slot untouched. Each kernel task reads all 128 source beams for
 one request, layer, head and K or V plane before writing any of them.
 
-The [engine checks](../../../vllm_gr/platforms/npu/runtime.py) limit this
+The [engine checks](../../../vllm_gr/platforms/npu/gr/runtime.py) limit this
 path to single-device, in-process A2 inference with table constraints, three
 stages and fixed beam and candidate widths of 128. The worker must be
 created by `GRInprocClient`. Multiprocess clients skip first-slot warmup
 and use `select_unshared_kv` even when `VLLM_ENABLE_V1_MULTIPROCESSING=0`.
 
-The [packed bank](../../../vllm_gr/platforms/npu/beam_state.py) must be
+The [packed bank](../../../vllm_ascend_native/beam/state.py) must be
 contiguous BF16 with 1 to 8 requests, 8 KV heads of size 128 and two slots.
 The kernel addresses pairs of BF16 values with signed 32-bit offsets.
 It derives the layer count from the bank and does not read hidden states
@@ -130,7 +130,7 @@ copies the result returned by `x_attention` into that tensor.
 
 ### Decode graph capture
 
-The [native graph manager](../../../vllm_gr/platforms/npu/acl_graph.py)
+The [native graph manager](../../../vllm_ascend_native/graph/manager.py)
 captures a FULL graph for each eligible combination of request count and
 input width. It uses the request counts in
 [`gr.beam_batch_sizes`](../../configuration/README.md#batch-sizes-and-token-budgets)
@@ -187,7 +187,7 @@ separately with `bash tools/ci/run_npu_wheel_tests.sh -v`.
 
 | Component | Responsibility |
 | --- | --- |
-| [XAttention](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode and checks the Beam geometry. |
-| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
-| [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
-| [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |
+| [xllm Decode](../../../vllm_ascend_native/ops/xllm/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/gr/beam/runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
+| [Suffix KV bank](../../../vllm_ascend_native/beam/state.py) | Holds Beam state and gathers parent suffix KV. |
+| [Ascend graph manager](../../../vllm_ascend_native/graph/manager.py) | Owns graph resources and dispatches [Prefill](../../../vllm_ascend_native/graph/prefill.py) and [Beam Decode](../../../vllm_ascend_native/graph/decode.py) replay. |

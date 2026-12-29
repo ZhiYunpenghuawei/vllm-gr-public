@@ -48,6 +48,14 @@ CUDA_STAGE_FILES = [
     "tests/tools/cuda_stage_typing_cases.py",
 ]
 
+# Always check the factory's return value against the real adapter and runner.
+ASCEND_STAGE_FILES = (
+    "vllm_ascend_native/worker/model_runner.py",
+    "vllm_gr/platforms/npu/gr/platform.py",
+    "vllm_gr/platforms/npu/gr/runner.py",
+    "vllm_gr/platforms/npu/gr/beam/runner.py",
+)
+
 
 def group_files(changed_files: list[str]) -> dict[str, list[str]]:
     """Group production and test files and expand runner contract checks."""
@@ -62,10 +70,12 @@ def group_files(changed_files: list[str]) -> dict[str, list[str]]:
             groups[CUDA_STAGE_GROUP] = list(CUDA_STAGE_FILES)
         elif not path.endswith((".py", ".pyi")) or path.startswith(GENERATED_GRPC_PREFIX):
             continue
-        elif path.startswith("vllm_gr/"):
+        elif path.startswith(("vllm_gr/", "vllm_ascend_native/")):
             groups[""].append(path)
         elif path.startswith("tests/"):
             groups["tests"].append(path)
+    if any(path in ASCEND_STAGE_FILES for path in groups[""]):
+        groups[""] = list(dict.fromkeys([*groups[""], *ASCEND_STAGE_FILES]))
     return groups
 
 

@@ -36,13 +36,22 @@ def test_mypy_checks_complete_boundary(changed_file: str) -> None:
     assert not any(groups.values())
 
 
+def test_mypy_checks_ascend_adapter_with_native_runner() -> None:
+    for path in mypy_hook.ASCEND_STAGE_FILES:
+        targets = mypy_hook.group_files([path])[""]
+        assert "vllm_gr/platforms/npu/gr/platform.py" in targets
+        assert "vllm_gr/platforms/npu/gr/runner.py" in targets
+        assert "vllm_ascend_native/worker/model_runner.py" in targets
+        assert len(targets) == len(set(targets))
+
+
 def test_mypy_routes_production_files_at_any_depth() -> None:
     paths = [
         "vllm_gr/_env_check.py",
         "vllm_gr/config/models.py",
         "vllm_gr/engine/arg_utils.py",
         "vllm_gr/v1/worker/types.pyi",
-        "vllm_gr/platforms/npu/ops/beam_kernel.py",
+        "vllm_ascend_native/ops/triton/beam_kernel.py",
     ]
     groups = mypy_hook.group_files(
         [

@@ -42,6 +42,8 @@ repos:
     - id: ruff-check
       args: [--output-format, github, --fix]
     - id: ruff-format
+      # Retain the exact upstream file for path-only patch imports.
+      exclude: ^vllm_ascend_native/device/hardware\.py$
 
   - repo: https://github.com/crate-ci/typos
     rev: v1.43.5
@@ -171,7 +173,7 @@ repos:
       name: Check GR runtime imports
       entry: python tools/pre_commit/check_runtime_imports.py
       language: python
-      files: ^vllm_gr/.*\.py$
+      files: ^(vllm_gr|vllm_ascend_native)/.*\.py$
       types: [python]
 
     - id: check-pickle-imports

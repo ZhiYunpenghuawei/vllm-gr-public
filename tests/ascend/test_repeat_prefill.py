@@ -8,7 +8,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.repeat_prefill import RepeatProjections, qualify_repeat_graph
+from vllm_ascend_native.graph.repeat_prefill import (
+    RepeatProjections,
+    qualify_repeat_graph,
+)
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

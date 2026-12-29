@@ -69,7 +69,7 @@ def _offline_config(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, G
 def test_first_slot_does_not_depend_on_ffn_or_model_name(
     monkeypatch: pytest.MonkeyPatch, field: str, value: int | str
 ) -> None:
-    from vllm_gr.platforms.npu.runtime import use_offline_beam_kernels
+    from vllm_gr.platforms.npu.gr.runtime import use_offline_beam_kernels
     from vllm_gr.v1.engine import core_client
 
     config, _ = _offline_config(monkeypatch)
@@ -84,7 +84,7 @@ def test_first_slot_does_not_depend_on_ffn_or_model_name(
 def test_offline_beam_kernel_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm import envs
 
-    from vllm_gr.platforms.npu.runtime import use_offline_beam_kernels
+    from vllm_gr.platforms.npu.gr.runtime import use_offline_beam_kernels
     from vllm_gr.v1.engine import core_client
 
     config, gr = _offline_config(monkeypatch)
@@ -114,6 +114,7 @@ def test_offline_beam_kernel_scope(monkeypatch: pytest.MonkeyPatch) -> None:
         replace(gr, beam_graph_enabled=False),
         replace(gr, npu_xllm_beam_decision=False),
         replace(gr, constraint=None),
+        replace(gr, deployment=replace(fixed, result_width=32)),
         replace(gr, deployment=replace(fixed, beam_width=(128, 64, 128))),
         replace(gr, deployment=replace(fixed, candidate_width=(128, 64, 128))),
     ):
@@ -131,9 +132,9 @@ def test_actual_client_controls_first_slot_warmup(
 ) -> None:
     from vllm.v1.engine import core_client as native
 
-    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-    from vllm_gr.platforms.npu.ops import xllm_beam
-    from vllm_gr.platforms.npu.runtime import use_offline_beam_kernels
+    from vllm_ascend_native.ops.xllm import beam as xllm_beam
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
+    from vllm_gr.platforms.npu.gr.runtime import use_offline_beam_kernels
     from vllm_gr.v1.engine import core_client, core_client_patch
 
     config, gr = _offline_config(monkeypatch)
@@ -147,7 +148,7 @@ def test_actual_client_controls_first_slot_warmup(
     managers: list[Any] = []
 
     def build(*args: Any, **kwargs: Any) -> Any:
-        managers.append(AscendGraphManager(runner, gr, {}))
+        managers.append(build_graph_manager(runner, gr, {}))
         return Mock()
 
     # All three factories see the same otherwise eligible configuration and

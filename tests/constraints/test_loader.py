@@ -24,8 +24,8 @@ from vllm_gr.constraints.validity import (
     valid_mask_from_counts,
 )
 from vllm_gr.ops.rec_constrained_topk import rec_constrained_topk_torch
-from vllm_gr.platforms.npu import candidates
-from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
+from vllm_gr.platforms.npu.gr.beam import constraints
+from vllm_gr.platforms.npu.gr.beam.constraints import AscendConstraintBackend
 
 
 def _config(path: Path, digest: str, **overrides: object) -> ConstraintTableSpec:
@@ -83,7 +83,7 @@ def test_top_k_limit_fails_before_artifact_io(
 ) -> None:
     device = torch.device("cuda")
     if backend is ConstraintBackendKind.PLATFORM:
-        from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+        from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
         monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
         device = Mock(spec=torch.device, type="npu")
@@ -198,7 +198,7 @@ def test_readiness_rejects_unnormalized_logprobs(
 ) -> None:
     table = make_table(first_token_ids=np.asarray([1, 3, 4], dtype=np.int32))
 
-    score = candidates.score_selected_tokens
+    score = constraints.score_selected_tokens
 
     def broken_score(
         logits: torch.Tensor,
@@ -216,7 +216,7 @@ def test_readiness_rejects_unnormalized_logprobs(
         return normalized.masked_fill(~valid, INVALID_LOGIT)
 
     # xLLM supplies IDs. Inject each error where the final beam scores are produced.
-    monkeypatch.setattr(candidates, "score_selected_tokens", broken_score)
+    monkeypatch.setattr(constraints, "score_selected_tokens", broken_score)
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     with pytest.raises(RuntimeError, match="normalized reference"):
         _readiness_backend(_fused_candidate_set_op, table=table, top_k=2)

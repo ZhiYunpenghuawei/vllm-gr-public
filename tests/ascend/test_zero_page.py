@@ -56,9 +56,10 @@ def test_zero_page_registration(
     pytest.importorskip("vllm")
     from vllm import envs
 
+    from vllm_ascend_native.graph import manager as m
     from vllm_gr.config.parser import gr_config_from_mapping
     from vllm_gr.engine.startup import offline_llm_construction
-    from vllm_gr.platforms.npu import acl_graph as m
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
 
     monkeypatch.setattr(envs, "VLLM_ENABLE_V1_MULTIPROCESSING", False)
     soc = Mock(return_value=220)
@@ -105,7 +106,7 @@ def test_zero_page_registration(
     gr.write_to_vllm_config(config)
 
     def check_budget(expected: int, *, constrained: bool = True) -> None:
-        mgr = m.AscendGraphManager(runner, gr, {}, constrained=constrained)
+        mgr = build_graph_manager(runner, gr, {}, constrained=constrained)
         factors = mgr.startup_plan_factors()
         assert mgr.extra_blocks == factors["extra_blocks"] == expected
         assert factors.get("kv_zero_page", False) == (expected == 1)
@@ -121,7 +122,7 @@ def test_zero_page_registration(
         bounded = replace(gr, deployment=replace(gr.deployment, prefill_kv_bound=11264))
         bounded.write_to_vllm_config(config)
         caplog.clear()
-        scratch = m.AscendGraphManager(runner, bounded, {}, constrained=True)
+        scratch = build_graph_manager(runner, bounded, {}, constrained=True)
         assert scratch.buckets[0] == 1 and scratch.extra_blocks == 648
         messages = [r.getMessage() for r in caplog.records if r.name == m.__name__]
         assert len(messages) == 1
@@ -129,7 +130,7 @@ def test_zero_page_registration(
         assert "gr.prefill_kv_bound=11264" in messages[0]
         gr.write_to_vllm_config(config)
         check_budget(648, constrained=False)
-        manager = m.AscendGraphManager(runner, gr, {}, constrained=True)
+        manager = build_graph_manager(runner, gr, {}, constrained=True)
         for obj, name, bad in (
             (manager, "bsnd_specs", ((512, 2),)),
             (manager, "buckets", (512, 513)),
@@ -157,7 +158,7 @@ def test_zero_page_registration(
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_reject_shared_or_incomplete_pages() -> None:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu.model_runner import _fresh_disjoint
+    from vllm_ascend_native.worker.model_runner import _fresh_disjoint
 
     batch: Any = NS(req_ids=("a", "b"), block_tables=((7, 2), (1,)))
     frame: Any = NS(
@@ -183,7 +184,7 @@ def test_reject_shared_or_incomplete_pages() -> None:
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_zero_page_staging_and_stale_owner() -> None:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu import acl_graph as m
+    from vllm_ascend_native.graph import manager as m
 
     device = torch.device("cpu")
     manager = _manager(m, device, 0, True)
@@ -229,8 +230,8 @@ def test_zero_page_release_waits_for_sync() -> None:
     import weakref
 
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu import acl_graph as m
-    from vllm_gr.platforms.npu.kv_cache import PagedKVCache
+    from vllm_ascend_native.attention.kv_cache import PagedKVCache
+    from vllm_ascend_native.graph import manager as m
 
     mgr = _manager(m, torch.device("cpu"), 8, True)
     owner: Any = PagedKVCache.__new__(PagedKVCache)
@@ -268,7 +269,7 @@ def test_zero_page_paged_tnd_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.soc import is_a2_soc
+    from vllm_ascend_native.runtime.soc import is_a2_soc
 
     if not is_a2_soc(torch.npu.get_soc_version()):
         pytest.skip("A2-only scatter")
@@ -277,8 +278,9 @@ def test_zero_page_paged_tnd_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def _check_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu import acl_graph as m
-    from vllm_gr.platforms.npu.attention import AscendAttentionImpl, create_causal_mask
+    from vllm_ascend_native.attention.backend import AscendAttentionImpl
+    from vllm_ascend_native.attention.metadata import create_causal_mask
+    from vllm_ascend_native.graph import manager as m
 
     device = torch.device("npu", torch.npu.current_device())
     mask = create_causal_mask(device)
@@ -289,7 +291,7 @@ def _check_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.npu.graph_pool_handle()
 
     def capture(protected: bool) -> tuple[Any, torch.Tensor]:
-        from vllm_gr.platforms.npu.kv_cache import PagedKVCache
+        from vllm_ascend_native.attention.kv_cache import PagedKVCache
 
         mgr = _manager(m, device, 8, protected)
         owner: Any = PagedKVCache.__new__(PagedKVCache)
@@ -351,8 +353,9 @@ def _check_scheduled_replay(mgr: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
     from vllm.v1.request import Request
 
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.gr import output
+    from vllm_gr.platforms.npu.gr.beam.runner import AscendBeamExecution
 
     # Only one attention layer is captured. No model or global model config is loaded.
     monkeypatch.setattr(vllm.config, "set_current_vllm_config", lambda _: nullcontext())
@@ -363,7 +366,9 @@ def _check_scheduled_replay(mgr: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     runner.graph_manager = mgr
     mgr.runner = runner
     mgr._task_update_error = None
-    beam = runner.beam_execution = AscendBeamExecution(runner, NS(beam_sid_stage_vocab=False), {})
+    beam = runner.beam_execution = AscendBeamExecution(
+        runner, NS(beam_sid_stage_vocab=False), {}, output_handler=output
+    )
     beam.session = object()
     entry = mgr.prefill["TND", 512, 0]
     # Stop before eager scatter on purpose: the final frame aliases two destinations.
@@ -414,12 +419,12 @@ def test_writer_never_touches_reserved_page(monkeypatch: pytest.MonkeyPatch) -> 
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.soc import is_a2_soc
+    from vllm_ascend_native.runtime.soc import is_a2_soc
 
     if not is_a2_soc(torch.npu.get_soc_version()):
         pytest.skip("A2-only scatter")
-    from vllm_gr.platforms.npu.ops.scatter_runs import scatter_bf16_rows
-    from vllm_gr.platforms.npu.ops.zero_page import write_live_rows
+    from vllm_ascend_native.ops.triton.scatter_runs import scatter_bf16_rows
+    from vllm_ascend_native.ops.triton.zero_page import write_live_rows
 
     device = torch.device("npu", torch.npu.current_device())
     # One contiguous tile straddles the boundary. Another mixes a live slot
