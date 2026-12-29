@@ -135,6 +135,28 @@ class CUDAConstraintBackend:
         degree = max(top_k, root_degree, info.max_prefix1_degree, info.max_prefix2_degree, 1)
         return 1 << (degree - 1).bit_length()
 
+    def shard_mask(self, token_ids: torch.Tensor, metadata: ConstraintMetadata) -> torch.Tensor:
+        from vllm_gr.constraints.validity import shard_eligibility
+
+        info = self.info.table_metadata
+        tables = self.tables()
+        if info.trie_count > 1 and metadata.trie_ids is None:
+            raise ValueError("multi-trie CUDA selection requires trie_ids")
+        root_degree = self._max_first_degree if info.trie_count > 1 else tables[0].numel()
+        degree = (root_degree, info.max_prefix1_degree, info.max_prefix2_degree)[
+            metadata.current_step
+        ]
+        return shard_eligibility(
+            token_ids,
+            metadata.prefix_token_ids,
+            metadata.current_step,
+            tables,
+            vocab_size=info.vocab_size,
+            max_degree=degree,
+            trie_ids=metadata.trie_ids if info.trie_count > 1 else None,
+            root_offsets=self._first_token_offsets,
+        )
+
     def tables(self) -> _ConstraintTables:
         tables = (
             self._first_token_ids,

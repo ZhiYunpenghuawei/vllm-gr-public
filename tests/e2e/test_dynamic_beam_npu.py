@@ -47,8 +47,47 @@ class DynamicBeamTestWorkerExtension:
 
     model_runner: Any
 
+    def check_tp_candidates(self) -> int:
+        """Compare the real TP collective with a full-window host reference."""
+        import torch
+        from vllm.distributed import get_tp_group
+
+        from vllm_gr.v1.beam.distributed_topk import distributed_topk
+
+        group = get_tp_group()
+        device = self.model_runner.device
+        rank = int(group.rank_in_group)
+        logits = torch.tensor([[2.0, 1.0, 2.0, 2.0, 2.0, 0.0], [8.0, 7.0, 6.0, 5.0, 4.0, 2.0]])
+        allowed = torch.tensor([[True] * 6, [False] * 3 + [True] * 3])
+        temperatures = torch.tensor([1.0, 0.5])
+        # TP2 has a tie across the cutoff on row 0. The maximum of row 1
+        # contributes to the denominator on a rank with no eligible tokens.
+        part = slice(3 * rank, 3 * rank + 3)
+        out = distributed_topk(
+            logits[:, part].to(device),
+            torch.arange(6, device=device)[part],
+            temperatures.to(device),
+            2,
+            group=group,
+            eligible=allowed[:, part].to(device),
+        )
+        scores = (logits / temperatures[:, None]).log_softmax(dim=1)
+        ids = torch.tensor([[0, 2], [3, 4]])
+        assert out.valid_mask.all().item()
+        assert torch.equal(out.token_ids.cpu(), ids)
+        torch.testing.assert_close(out.logprobs.cpu(), scores.gather(1, ids), atol=2e-6, rtol=1e-6)
+        return rank
+
+    def check_tp_cleanup(self, fail_rank: int | None = None) -> None:
+        execution = self.model_runner.beam_execution
+        execution.assert_drained()
+        if execution.shard.group.rank_in_group == fail_rank:
+            raise RuntimeError("injected TP worker RPC failure")
+
     def dynamic_beam_trace_start(self) -> None:
-        self._dynamic_beam_trace = NPUV2BeamTrace(self.model_runner)
+        self._dynamic_beam_trace = NPUV2BeamTrace(
+            self.model_runner, capture_scores=self.model_runner.beam_execution.shard is not None
+        )
 
     def dynamic_beam_trace_stop(self) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = self._dynamic_beam_trace.finish()
@@ -79,7 +118,7 @@ def _run_case(
 
     widths = schedule or (_WIDTH,) * 3
     returned = widths[-1] if result_width is None else result_width
-    before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+    before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
     llm.collective_rpc("dynamic_beam_trace_start")
     try:
         outputs: list[Any] = llm.beam_search(
@@ -100,7 +139,10 @@ def _run_case(
             output_mode="full",
         )
     finally:
-        events = llm.collective_rpc("dynamic_beam_trace_stop")[0]
+        traces = llm.collective_rpc("dynamic_beam_trace_stop")
+    events = traces[0]
+    assert len(traces) == len(before)
+    assert all(trace == events for trace in traces[1:]), traces
     assert [event["stage"] for event in events] == [0, 1, 2], events
     assert [event["input_width"] for event in events] == [1, widths[0], widths[1]], events
     assert [event["output_width"] for event in events] == list(widths), events
@@ -112,14 +154,16 @@ def _run_case(
     ], events
     expected_dynamic = widths != (_WIDTH,) * 3 or result_width is not None
     assert all(event["dynamic_state"] == expected_dynamic for event in events[1:]), events
-    after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+    after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
     expected_full = ((1, 2) if graph else ()) if full_stages is None else full_stages
-    assert after["full_dispatches"] - before["full_dispatches"] == len(expected_full)
+    expected_fallbacks = 2 - len(expected_full) if fallback_count is None else fallback_count
+    for start, end in zip(before, after, strict=True):
+        assert end["full_dispatches"] - start["full_dispatches"] == len(expected_full)
+        if graph:
+            assert end["fallbacks"] - start["fallbacks"] == expected_fallbacks, end
     if graph:
         for stage in (1, 2):
             assert (events[stage]["runtime_mode"] == "FULL") == (stage in expected_full), events
-        expected_fallbacks = 2 - len(expected_full) if fallback_count is None else fallback_count
-        assert after["fallbacks"] - before["fallbacks"] == expected_fallbacks, after
     begin = tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN)
     end = tokenizer.convert_tokens_to_ids(_END_TOKEN)
     assert len(outputs) == len(prompts)
@@ -262,6 +306,52 @@ def test_npu_dynamic_beam_full_model_eager_graph(tmp_path: Path) -> None:
                 else:
                     process.kill()
                 process.wait()
+
+
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(480)
+def test_onerec_tp2_beam_replay_and_fallback(tmp_path: Path) -> None:
+    import torch
+
+    from tests.helpers.gr_config import npu_dynamic_engine_args
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two Ascend devices")
+    model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
+    artifact = tmp_path / "tp2.safetensors"
+    tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
+        model, artifact, beam_width=_WIDTH
+    )
+    prompts = [_prompt_tokens(tokenizer, 127), _prompt_tokens(tokenizer, 159)[:127]]
+    args = npu_dynamic_engine_args(
+        model,
+        artifact,
+        digest,
+        tokenizer_digest,
+        beam_width=_WIDTH,
+        graph=True,
+        explicit_widths=False,
+    )
+    args["dtype"] = "bfloat16"
+    args["gr"]["beam_batch_sizes"] = [1, 2]
+    with GRLLM(
+        **args,
+        tensor_parallel_size=2,
+        compilation_config={"mode": "NONE", "cudagraph_mode": "NONE"},
+    ) as llm:
+        assert llm.collective_rpc("check_tp_candidates") == [0, 1]
+        fixed = _run_case(llm, tokenizer, prompts, legal, None, None, graph=True)
+        _run_case(llm, tokenizer, prompts, legal, (32, 16, 8), None, graph=True, full_stages=(1,))
+        # A failure on a non-output worker must reach the caller. Subsequent
+        # requests must observe neither stale RPC replies nor a live session.
+        with pytest.raises(RuntimeError, match="injected TP worker RPC failure"):
+            llm.collective_rpc("check_tp_cleanup", kwargs={"fail_rank": 1}, timeout=30)
+        repeated = _run_case(llm, tokenizer, prompts, legal, None, None, graph=True)
+        _assert_batch_equal(fixed, repeated, "TP2 after dynamic fallback")
+        assert llm.collective_rpc("check_tp_cleanup") == [None, None]
 
 
 if __name__ == "__main__":

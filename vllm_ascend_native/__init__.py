@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Single-rank Ascend execution for vLLM."""
+"""Native Ascend execution for vLLM."""
 
 from __future__ import annotations
 

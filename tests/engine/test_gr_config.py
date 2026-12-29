@@ -723,7 +723,7 @@ def test_native_engine_does_not_inherit_gr_defaults_or_parallelism_limits(
     assert GRConfig.from_vllm_config(native_host).beam_max_width is None
     gr = prepared_engine_args(model=str(tmp_path), tensor_parallel_size=2, gr={})
     assert "vllm_gr" in gr.additional_config and gr.max_model_len == 8192
-    with pytest.raises(ValueError, match="TP/PP/DP/DCP/PCP=1"):
+    with pytest.raises(ValueError, match="Beam TP requires"):
         arg_utils_gr.create_engine_config(gr)
 
 
@@ -849,6 +849,35 @@ def test_driver_rejects_inline_settings(extra: Any) -> None:
 
     with pytest.raises(ValueError, match="--config"):
         prepare_engine_settings(None, {"additional_config": extra}, {})
+
+
+@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+def test_beam_tp_requires_one_local_group(device: str) -> None:
+    from vllm_gr.config.execution import validate_gr_execution_runtime
+
+    parallel = SimpleNamespace(
+        tensor_parallel_size=2, world_size=2, distributed_executor_backend="mp"
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        device_config=SimpleNamespace(device_type=device),
+        parallel_config=parallel,
+    )
+    validate_gr_execution_runtime(config)
+    for key, value in (
+        ("tensor_parallel_size", 3),
+        ("world_size", 4),
+        ("nnodes", 2),
+        ("distributed_executor_backend", "ray"),
+        ("enable_expert_parallel", True),
+        ("data_parallel_size", 2),
+        ("prefill_context_parallel_size", 2),
+        ("decode_context_parallel_size", 2),
+        ("pipeline_parallel_size", 2),
+    ):
+        config.parallel_config = SimpleNamespace(**(vars(parallel) | {key: value}))
+        with pytest.raises(ValueError, match="Beam TP|PP/DP/DCP/PCP"):
+            validate_gr_execution_runtime(config)
 
 
 def test_gr_runtime_rejects_multimodal_models() -> None:

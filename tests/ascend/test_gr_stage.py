@@ -1328,7 +1328,9 @@ def test_postprocessing_warmup_uses_admitted_shapes(
 
     monkeypatch.setattr(warmup, "select_unconstrained_candidates", record_candidates)
     runner = SimpleNamespace(
-        beam_execution=SimpleNamespace(gr_config=gr, sid_vocab=None, projection=None),
+        beam_execution=SimpleNamespace(
+            gr_config=gr, sid_vocab=None, projection=None, constraint_backend=None
+        ),
         beam_workspace=SimpleNamespace(max_batch_size=4),
         candidate_workspace=object(),
         vllm_config=SimpleNamespace(

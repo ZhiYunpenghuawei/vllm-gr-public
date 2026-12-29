@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -407,7 +408,7 @@ def test_native_runner_config_cannot_select_v1(
 @pytest.mark.parametrize(  # type: ignore[misc]
     "field,value",
     [
-        ("tensor_parallel_size", 2),
+        ("tensor_parallel_size", 3),
         ("pipeline_parallel_size", 2),
         ("data_parallel_size", 2),
         ("prefill_context_parallel_size", 2),
@@ -418,7 +419,7 @@ def test_native_runner_config_cannot_select_v1(
 def test_unsupported_parallelism(native: SimpleNamespace, field: str, value: int | bool) -> None:
     native.platform.apply_config_platform_defaults(native.config)
     setattr(native.config.parallel_config, field, value)
-    with pytest.raises(ValueError, match="single-rank"):
+    with pytest.raises(ValueError, match="single-node TP"):
         native.platform.check_and_update_config(native.config)
 
 
@@ -499,31 +500,41 @@ def test_worker_startup_transport_and_readiness_rpc(
         worker.get_gr_worker_readiness()
 
 
-def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
-    worker = make_worker(native)
+@pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1)])  # type: ignore[misc]
+def test_worker_lifecycle_and_model_loading(
+    native: SimpleNamespace, tp: int, rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HCCL_DETERMINISTIC", raising=False)
+    native.config.parallel_config.tensor_parallel_size = tp
+    worker = native.worker(native.config, rank, rank, "tcp://127.0.0.1:10001", rank == 0)
     worker.init_device()
     try:
+        assert os.environ.get("HCCL_DETERMINISTIC") == ("true" if tp > 1 else None)
         native.distributed.init_distributed_environment.assert_called_once_with(
-            world_size=1,
-            rank=0,
+            world_size=tp,
+            rank=rank,
             distributed_init_method="tcp://127.0.0.1:10001",
-            local_rank=0,
+            local_rank=rank,
             backend="hccl",
         )
         native.distributed.ensure_model_parallel_initialized.assert_called_once_with(
-            1,
+            tp,
             1,
             1,
             1,
             backend="hccl",
         )
-        native.npu.set_device.assert_called_once_with(("npu", 0))
+        native.npu.set_device.assert_called_once_with(("npu", rank))
         native.seed.set_random_seed.assert_called_once_with(123)
-        native.memory.MemorySnapshot.assert_called_once_with(device=("npu", 0), auto_measure=False)
+        native.memory.MemorySnapshot.assert_called_once_with(
+            device=("npu", rank), auto_measure=False
+        )
         native.utils.request_memory.assert_called_once_with(
             native.snapshot, native.config.cache_config
         )
-        native.workspace.init_workspace_manager.assert_called_once_with(("npu", 0), num_ubatches=1)
+        native.workspace.init_workspace_manager.assert_called_once_with(
+            ("npu", rank), num_ubatches=1
+        )
         assert native.events.index("model_parallel") < native.events.index("workspace")
         assert native.state.distributed and native.state.workspace
         assert worker.requested_memory == 512
@@ -538,7 +549,7 @@ def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
             native.model, native.config.model_config
         )
         native.postprocess.process_weights_after_loading.assert_called_once_with(
-            native.model, native.config.model_config, ("npu", 0)
+            native.model, native.config.model_config, ("npu", rank)
         )
         assert native.loader.get_model_loader.call_args.args[0].load_format == "dummy"
         assert native.config.load_config.load_format == "auto"
@@ -547,6 +558,7 @@ def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
         assert native.events[-3:] == ["empty_cache", "empty_cache", "config_exit"]
     finally:
         worker.shutdown()
+    assert "HCCL_DETERMINISTIC" not in os.environ
     assert native.events[-4:] == [
         "reset_workspace",
         "destroy_model_parallel",
@@ -680,7 +692,7 @@ def test_worker_does_not_initialize_without_hccl(native: SimpleNamespace) -> Non
 
 
 def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
-    with pytest.raises(ValueError, match="rank 0"):
+    with pytest.raises(ValueError, match="rank and local rank"):
         make_worker(native, rank=1).init_device()
     native.npu.get_soc_version.return_value = 250
     with pytest.raises(RuntimeError, match="does not support SoC 250"):

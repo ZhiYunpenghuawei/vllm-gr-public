@@ -39,8 +39,27 @@ are covered under [benchmark compatibility](../benchmarking/throughput.md#benchm
 
 ### Independent HTTP replicas
 
-Start each CUDA replica on its own device and port with the same served model
-name and compatible catalog configuration. Each process owns its own engine and
-KV cache. Route requests through your HTTP proxy and send a
-[`POST /v1/completions` request](completions.md#request) through it to verify
-the deployment.
+Start one server per replica on a separate port with a disjoint set of devices.
+Use the same model revision, tokenizer and catalog on each server. Keep
+`data_parallel_size=1` inside each engine. Each replica owns its KV cache.
+For four devices, compare four TP1 endpoints, two TP2 endpoints or one TP4
+endpoint where the model and backend support the chosen TP size. Route to the
+endpoint for the entire TP group. All prompts in one
+[`POST /v1/completions` request](completions.md#request) stay together.
+
+The [asyncio proxy example](../../examples/online_serving/beam_search/replica_routing.py)
+tracks outstanding requests per endpoint in one event loop. Give each request
+a unique ID and pass the current healthy endpoints to `router.forward`. The
+`send` coroutine must keep the upstream HTTP exchange open until the last
+response byte and close it on cancellation. A downstream disconnect can cancel
+the forwarding task or call `router.cancel(request_id)`. Both reach the original
+exchange even after a health change. Propagate upstream failures to the caller.
+Replaying a partially completed request elsewhere could duplicate results.
+
+By default the proxy chooses the shortest queue, counting both waiting and
+running requests seen by this proxy. If the proxy has reliable prefix cache
+information for this prompt, pass `cached_tokens` keyed by endpoint. The longest
+reusable prefix wins among equally loaded replicas. Omit stale hints after
+eviction, restart or model changes. To compare the policies, replay the same
+arrival trace with and without hints and count correct responses delivered
+within the deadline, including queue time.
