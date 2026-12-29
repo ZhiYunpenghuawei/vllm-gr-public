@@ -186,13 +186,16 @@ def test_installed_onerec_gr_runtime(
     record_property("engine_core_worker_runtime", json.dumps(worker, sort_keys=True))
     assert worker["pid"] != driver["pid"]
     assert worker["process"] == "EngineCore"
-    assert worker["worker"] == "vllm_gr.platforms.npu.worker.AscendWorker"
-    assert worker["runner"] == "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+    assert worker["worker"] == "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
+    assert worker["runner"] == "vllm_ascend_native.worker.model_runner.AscendModelRunner"
     assert worker["device"].startswith("npu")
     assert worker["gr_bound"]
     assert worker["v2_model_runner_env"] == "1"
     for identity in (driver, worker):
-        assert identity["platform"].startswith("vllm_gr.platforms.npu.")
+        assert identity["platform"] in (
+            "vllm_ascend_native.platform.AscendPlatform",
+            "vllm_gr.platforms.npu.gr.platform.AscendGRPlatform",
+        )
         assert not identity["legacy_distribution"]
         assert not identity["legacy_modules"]
         assert not identity["legacy_libraries"]

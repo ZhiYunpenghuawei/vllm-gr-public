@@ -15,6 +15,7 @@
 /vllm_gr/constraints/     @hsliuustc0106 @zhanghanleo10 @candanzg
 /tests/constraints/       @hsliuustc0106 @zhanghanleo10 @candanzg
 /vllm_gr/platforms/npu/   @hsliuustc0106 @zhanghanleo10 @candanzg
+/vllm_ascend_native/      @hsliuustc0106 @zhanghanleo10 @candanzg
 /vllm_gr/ops/npu/         @hsliuustc0106 @zhanghanleo10 @candanzg
 
 # CI

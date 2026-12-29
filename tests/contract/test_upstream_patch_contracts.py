@@ -12,7 +12,7 @@ import regex as re
 import yaml
 
 from tests.helpers.native_platform import native_platform
-from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
 
 def _parameter_names(callable_obj: object) -> list[str]:
@@ -93,7 +93,11 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
     assert core_ids.isdisjoint(backend_ids)
     for item in patches:
         for path in item["owner"].split(", "):
-            if " and " not in path and path.startswith("vllm_gr/") and path.endswith(".py"):
+            if (
+                " and " not in path
+                and path.startswith(("vllm_gr/", "vllm_ascend_native/"))
+                and path.endswith(".py")
+            ):
                 assert Path(path).is_file(), path
 
 

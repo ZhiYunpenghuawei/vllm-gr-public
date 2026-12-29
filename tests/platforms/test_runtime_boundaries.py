@@ -3,6 +3,10 @@
 """Keep device and model selection outside shared scheduling and worker lifecycles."""
 
 import ast
+import os
+import subprocess
+import sys
+from importlib.util import resolve_name
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +16,7 @@ import pytest
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 _ROOT = Path(__file__).resolve().parents[2] / "vllm_gr"
+_ASCEND = _ROOT.parent / "vllm_ascend_native"
 
 
 _VENDORS = {"cuda", "npu", "ascend", "musa", "mlu", "rocm"}
@@ -72,10 +77,120 @@ def test_model_features_do_not_name_backends() -> None:
             assert field.split("_")[0] not in _VENDORS
 
 
+def test_native_ascend_backend_does_not_import_gr_adapter() -> None:
+    assert (_ASCEND / "worker" / "worker.py").is_file()
+    violations = []
+    for path in _ASCEND.rglob("*.py"):
+        package = ".".join(path.parent.relative_to(_ROOT.parent).parts)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        loaders = {"__import__", "import_module"}
+        loaders.update(
+            alias.asname
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module in {"importlib", "builtins"}
+            for alias in node.names
+            if alias.name in loaders and alias.asname
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), package)
+                names = [f"{base}.{alias.name}" for alias in node.names]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id in loaders)
+                or (isinstance(node.func, ast.Attribute) and node.func.attr in loaders)
+            ):
+                args = node.args[:1] + [kw.value for kw in node.keywords if kw.arg == "name"]
+                names = [
+                    arg.value
+                    for arg in args
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                ]
+            else:
+                continue
+            for name in names:
+                if name.split(".")[0] == "vllm_gr":
+                    line = getattr(node, "lineno", 0)
+                    violations.append(f"{path.relative_to(_ASCEND)}:{line}: {name}")
+    assert not violations, violations
+
+
+def test_native_ascend_runners_import_without_gr_adapter(tmp_path: Path) -> None:
+    # Expose only the native package from this checkout, keeping the runtime's
+    # own import paths. Block editable and installed GR copies as well.
+    (tmp_path / _ASCEND.name).symlink_to(_ASCEND, target_is_directory=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+native = Path("vllm_ascend_native").resolve()
+sys.path[:] = [p for p in sys.path if Path(p).resolve() != native.parent]
+sys.path.insert(0, str(Path.cwd()))
+sys.modules["vllm_gr"] = None
+
+import torch
+from vllm_ascend_native.worker import async_output, model_runner, worker
+
+assert Path(worker.__file__).resolve().is_relative_to(native)
+# Exercise the actual startup and cleanup stack on CPU with device services
+# and distributed calls stubbed out.
+worker.torch = SimpleNamespace(
+    device=lambda *args: torch.device("cpu"),
+    npu=Mock(),
+    distributed=Mock(is_initialized=lambda: False, get_backend=lambda: "hccl"),
+)
+worker.set_current_vllm_config = lambda config: nullcontext()
+worker.is_workspace_manager_initialized = lambda: False
+for name in (
+    "check_runtime", "check_device", "install_npu_allocator_compat", "set_random_seed",
+    "init_distributed_environment", "ensure_model_parallel_initialized",
+    "destroy_distributed_environment", "destroy_model_parallel",
+    "npu_memory_snapshot", "request_memory", "init_workspace_manager", "reset_workspace_manager",
+):
+    setattr(worker, name, Mock())
+
+config = SimpleNamespace(additional_config={}, use_v2_model_runner=True)
+with patch.object(worker.WorkerBase, "__init__", return_value=None):
+    instance = worker.AscendWorker(config, 0, 0, "local")
+instance.vllm_config = config
+instance.parallel_config = SimpleNamespace(
+    tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
+    prefill_context_parallel_size=1, decode_context_parallel_size=1,
+    enable_expert_parallel=False, assigned_physical_gpu_ids=None,
+)
+instance.model_config = SimpleNamespace(seed=0)
+instance.cache_config = Mock()
+instance.rank = instance.local_rank = 0
+instance.current_platform = Mock()
+instance.distributed_init_method = "local"
+instance.device = None
+instance.init_device()
+assert isinstance(instance.model_runner, model_runner.AscendModelRunner)
+instance.shutdown()
+instance.shutdown()
+assert instance.model_runner is instance.device is None
+worker.reset_workspace_manager.assert_called_once_with()
+worker.destroy_distributed_environment.assert_called_once_with()
+""",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "VLLM_PLUGINS": ""},
+        check=True,
+    )
+
+
 def test_native_ascend_owns_model_admission() -> None:
     import torch
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     model = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None, dtype=torch.bfloat16)
     config: Any = SimpleNamespace(model_config=model)

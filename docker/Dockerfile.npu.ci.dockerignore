@@ -14,6 +14,7 @@
 !docs/cli/patches/vllm-0.36.0-gr-cli.patch
 !requirements/
 !vllm_gr/
+!vllm_ascend_native/
 !benchmarks/open_one_rec/
 !docker/ascend/
 **/__pycache__/

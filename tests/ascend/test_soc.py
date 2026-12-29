@@ -9,7 +9,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from vllm_gr.platforms.npu import soc
+from vllm_ascend_native.runtime import soc
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -21,8 +21,10 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
         (220, True, True, False),
         (225, True, True, False),
         (226, False, False, False),
+        (250, False, False, False),
         (260, True, True, True),
         (261, False, False, False),
+        (270, False, False, False),
     ],
 )
 def test_soc_capabilities(version: int, supported: bool, fusion: bool, refine: bool) -> None:
@@ -44,3 +46,15 @@ def test_vector_core_count_is_cached_per_device(monkeypatch: pytest.MonkeyPatch)
         assert properties.call_args_list == [call(0), call(1)]
     finally:
         soc.get_vector_core_count.cache_clear()
+
+
+def test_upstream_identification_does_not_enable_unvalidated_devices() -> None:
+    from vllm_ascend_native.device.hardware import (
+        AscendDeviceType,
+        device_type_from_runtime_soc,
+        device_type_from_soc_version,
+    )
+
+    assert device_type_from_runtime_soc(270) is AscendDeviceType.A6
+    assert device_type_from_soc_version("ascend960") is AscendDeviceType.A6
+    assert not soc.is_supported_soc(270)

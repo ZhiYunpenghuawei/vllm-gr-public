@@ -363,7 +363,13 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     shutil.copytree(REPO_ROOT / "requirements", source / "requirements")
     (source / "vllm_gr").mkdir()
     (source / "vllm_gr" / "__init__.py").write_text("from ._version import __version__\n")
-    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/npu/runtime.py"):
+    for name in (
+        "vllm_gr/platforms/compat.py",
+        "vllm_gr/platforms/npu/gr/runtime.py",
+        "vllm_ascend_native/__init__.py",
+        "vllm_ascend_native/runtime/runtime.py",
+        "vllm_ascend_native/UPSTREAM.md",
+    ):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / name, target)
@@ -466,6 +472,8 @@ def test_sdist_wheel_metadata(
     wheel = next(wheel_dir.glob("*.whl"))
     assert BytesParser().parsebytes((extracted / "PKG-INFO").read_bytes())["Version"] == expected
     with zipfile.ZipFile(wheel) as wheel_archive:
+        assert "vllm_ascend_native/runtime/runtime.py" in wheel_archive.namelist()
+        assert "vllm_ascend_native/UPSTREAM.md" in wheel_archive.namelist()
         metadata_path = next(
             name for name in wheel_archive.namelist() if name.endswith("/METADATA")
         )

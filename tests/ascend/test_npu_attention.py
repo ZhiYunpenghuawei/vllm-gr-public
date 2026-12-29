@@ -21,8 +21,8 @@ def test_paged_attention_matches_causal_oracle(
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.attention import (
-        AscendAttentionImpl,
+    from vllm_ascend_native.attention.backend import AscendAttentionImpl
+    from vllm_ascend_native.attention.metadata import (
         AscendAttentionMetadata,
         create_causal_mask,
     )

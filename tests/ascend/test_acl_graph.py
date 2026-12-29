@@ -20,13 +20,14 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 @pytest.fixture  # type: ignore[misc]
 def graph_module() -> Any:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu import acl_graph
+    from vllm_ascend_native.graph import manager as acl_graph
 
     return acl_graph
 
 
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
-    m = graph_module
+    from vllm_ascend_native.graph import prefill as m
+
     assert m.padded_tnd_lengths((0, 2, 5), (130, 127), 8) == ([2, 8], [130, 130])
     assert m.parse_bsnd_specs("8,2;16,4;8,2", (8, 16)) == ((8, 2), (16, 4))
     with pytest.raises(ValueError):
@@ -51,7 +52,9 @@ def test_decode_updates_stable_binding_and_miss(graph_module: Any) -> None:
         step_tensor=torch.ones(1, dtype=torch.int32),
         beam_slots=torch.zeros(1, dtype=torch.int32),
     )
-    entry = m.DecodeGraph(
+    from vllm_ascend_native.graph.decode import DecodeGraph
+
+    entry = DecodeGraph(
         torch.zeros(2, dtype=torch.long), torch.zeros(2, dtype=torch.long), target, bank
     )
 
@@ -411,7 +414,9 @@ def _multi_batch_graph_manager(
         }
     )
     gr.write_to_vllm_config(config)
-    return m.AscendGraphManager(runner, gr, {})
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
+
+    return build_graph_manager(runner, gr, {})
 
 
 def test_cached_prefill_selects_only_bf16_prefix_hits_with_padding_overflow(
@@ -641,7 +646,7 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 ) -> None:
     from vllm.config import CompilationMode, CUDAGraphMode
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     manager = _multi_batch_graph_manager(graph_module)
     runner = manager.runner
@@ -676,8 +681,8 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 def test_piecewise_decode_positions_fit_short_context(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm_ascend_native.graph import piecewise as piecewise_graph
     from vllm_gr.models import qwen3
-    from vllm_gr.platforms.npu import piecewise_graph
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -714,7 +719,7 @@ def test_piecewise_decode_positions_fit_short_context(
 
 
 def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module: Any) -> None:
-    from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
+    from vllm_gr.platforms.npu.gr.user_kv import load_ascend_user_kv_graph_policy
 
     manager = _multi_batch_graph_manager(
         graph_module,
@@ -771,7 +776,7 @@ def test_profile_counts_capture_once_and_restores_kv(
     if decode != "full":
         manager.decode_shapes = ()
     if decode == "piecewise":
-        from vllm_gr.platforms.npu import piecewise_graph
+        from vllm_ascend_native.graph import piecewise as piecewise_graph
 
         manager.piecewise_shape = (2, 4)
         manager.runner._forward_hidden = Mock()
@@ -863,7 +868,8 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     from vllm import envs
     from vllm.v1.worker import startup_plan
 
-    from vllm_gr.platforms.npu import worker
+    from vllm_ascend_native.worker import worker
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
 
     monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", True)
     monkeypatch.setattr(envs, "VLLM_CACHE_ROOT", str(tmp_path))
@@ -876,7 +882,7 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
 
     def boot(free: int = 800) -> Any:
-        w = object.__new__(worker.AscendWorker)
+        w = object.__new__(AscendGRWorker)
         manager = _multi_batch_graph_manager(graph_module, prefill=True)
         w.vllm_config = config = manager.runner.vllm_config
         config.compile_factors = lambda: {"additional": config.additional_config}

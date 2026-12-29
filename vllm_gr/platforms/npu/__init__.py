@@ -5,10 +5,8 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+from vllm_ascend_native import require_v2_model_runner as require_v2_model_runner
 
 
 def register() -> str | None:
@@ -25,14 +23,5 @@ def register() -> str | None:
     import torch
 
     if torch.npu.device_count() > 0:
-        return "vllm_gr.platforms.npu.platform.AscendPlatform"
+        return "vllm_ascend_native.platform.AscendPlatform"
     return None
-
-
-def require_v2_model_runner(config: VllmConfig) -> None:
-    """The native Ascend worker only implements the model-runner V2 protocol."""
-    value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
-    if getattr(config, "use_v2_model_runner", True) is False or (
-        value is not None and value.strip().lower() in ("0", "false", "no", "off", "")
-    ):
-        raise ValueError("Ascend requires ModelRunner V2; unset VLLM_USE_V2_MODEL_RUNNER")

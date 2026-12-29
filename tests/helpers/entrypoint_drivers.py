@@ -103,9 +103,11 @@ def check_offline(
         else:
             assert ready["versions"]["vllm"] == "0.36.0+empty", ready
             assert "vllm-ascend" not in ready["versions"], ready
-            assert ready["worker_classes"][0] == "vllm_gr.platforms.npu.worker.AscendWorker", ready
+            assert ready["worker_classes"][0] == "vllm_gr.platforms.npu.gr.worker.AscendGRWorker", (
+                ready
+            )
             assert {item["backend"] for item in ready["attention_implementations"]} == {
-                "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+                "vllm_ascend_native.attention.backend.AscendAttentionBackend"
             }, ready
 
         def submit(

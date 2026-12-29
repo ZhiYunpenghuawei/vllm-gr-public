@@ -22,8 +22,11 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
-    from vllm_gr.platforms.npu.ops.xattention import is_available, xattention_decode
+    from vllm_ascend_native.beam.state import PackedSuffixKV
+    from vllm_ascend_native.ops.xllm.xattention import (
+        is_available,
+        xattention_decode,
+    )
 
     assert is_available(), "The target NPU runtime must provide real xLLM XAttention"
     device = torch.device("npu:0")

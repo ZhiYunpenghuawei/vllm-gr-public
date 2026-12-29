@@ -94,22 +94,26 @@ if not origin.is_relative_to(install_dir):
     raise SystemExit(f"vllm_gr imported outside wheel target: {origin}")
 
 # Resolving dotted module specs imports parent packages, which can require PyTorch.
-for module in (
-    "v1.worker.model_runner_patch",
-    "v1.worker.cuda.gpu_stage_hooks",
-    "v1.worker.cuda.v2.gpu_model_runner_v2_patch",
-    "v1.worker.cuda.v2.gpu_model_runner_v2_resources",
-    "platforms.npu.platform",
-    "platforms.npu.gr_platform",
-    "platforms.npu.worker",
-    "platforms.npu.model_runner",
-    "platforms.npu.acl_graph",
-    "platforms.npu.ops.xllm",
-    "platforms.npu.ops.xattention",
-    "v1.worker.mlu.worker",
+for path in (
+    "vllm_gr/v1/worker/model_runner_patch.py",
+    "vllm_gr/v1/worker/cuda/gpu_stage_hooks.py",
+    "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py",
+    "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py",
+    "vllm_gr/v1/worker/mlu/worker.py",
+    "vllm_gr/platforms/npu/gr/platform.py",
+    "vllm_gr/platforms/npu/gr/worker.py",
+    "vllm_ascend_native/__init__.py",
+    "vllm_ascend_native/UPSTREAM.md",
+    "vllm_ascend_native/platform.py",
+    "vllm_ascend_native/device/hardware.py",
+    "vllm_ascend_native/worker/worker.py",
+    "vllm_ascend_native/worker/model_runner.py",
+    "vllm_ascend_native/graph/manager.py",
+    "vllm_ascend_native/ops/xllm/loader.py",
+    "vllm_ascend_native/ops/xllm/xattention.py",
 ):
-    if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
-        raise SystemExit(f"module missing from installed wheel: {module}")
+    if not (install_dir / path).is_file():
+        raise SystemExit(f"file missing from installed wheel: {path}")
 
 version = metadata.version("vllm-gr")
 source_dir = Path(os.environ["SOURCE_DIR"])

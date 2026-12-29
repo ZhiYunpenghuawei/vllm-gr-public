@@ -46,8 +46,17 @@ pytestmark = [
 BASELINE = "beam_search_performance_npu.json"
 CANDIDATE_RUNS = 4
 DRIVER = "tests.e2e.run_beam_performance_npu"
-NATIVE_PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
-NATIVE_RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+NATIVE_PLATFORM = "vllm_ascend_native.platform.AscendPlatform"
+NATIVE_RUNNER = "vllm_ascend_native.worker.model_runner.AscendModelRunner"
+# Only saved schema-2 profiles may carry these platform and runner pairs.
+LEGACY_RUNNERS = {
+    "vllm_gr.platforms.npu.platform.AscendPlatform": (
+        "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+    ),
+    "vllm_gr.platforms.npu.backend.platform.AscendPlatform": (
+        "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
+    ),
+}
 
 
 def _run(module: str, args: list[str], log: Path) -> None:
@@ -120,7 +129,7 @@ def _prepare(tmp_path: Path, output: Path) -> dict[str, Any]:
     }
 
 
-def _validate_runtime(runtime: dict[str, Any]) -> int:
+def _validate_runtime(runtime: dict[str, Any], *, allow_legacy: bool = False) -> int:
     """Check the recorded identities and return the number of verified workers."""
     runners = runtime.get("runner_classes")
     if (
@@ -129,9 +138,14 @@ def _validate_runtime(runtime: dict[str, Any]) -> int:
         or any(not isinstance(name, str) or not name.strip() for name in runners)
     ):
         raise ValueError("Missing or invalid Ascend runner classes")
-    if runtime.get("platform") != NATIVE_PLATFORM:
+    platform = runtime.get("platform")
+    if platform == NATIVE_PLATFORM:
+        expected_runner = NATIVE_RUNNER
+    elif allow_legacy and isinstance(platform, str) and platform in LEGACY_RUNNERS:
+        expected_runner = LEGACY_RUNNERS[platform]
+    else:
         raise ValueError("Expected the native Ascend platform")
-    if any(name != NATIVE_RUNNER for name in runners):
+    if any(name != expected_runner for name in runners):
         raise ValueError("Expected the native Ascend ModelRunner V2")
     if runtime.get("runner") != runners[0]:
         raise ValueError("Inconsistent Ascend runner identity")
@@ -219,14 +233,14 @@ def _measure(tmp_path: Path, run: Path, inputs: dict[str, Any]) -> dict[str, Any
     return {**inputs, "hardware": _hardware(runtime), "runtime": runtime, "cases": cases}
 
 
-def _validate_profile(profile: dict[str, Any]) -> None:
+def _validate_profile(profile: dict[str, Any], *, allow_legacy: bool = False) -> None:
     # Schema 1 is a single recording. It is never an accepted Ascend reference.
     if profile["schema_version"] != CALIBRATED_SCHEMA_VERSION:
         raise ValueError("Expected a calibrated Ascend ModelRunner V2 baseline")
     runtime = profile["reference"]["runtime"]
     expected = FIXED_WORKLOAD["measured_runs"] * (FIXED_WORKLOAD["generated_steps"] - 1)
     for run in profile["calibration"]["measurements"]:
-        worker_count = _validate_runtime(run["runtime"])
+        worker_count = _validate_runtime(run["runtime"], allow_legacy=allow_legacy)
         if run["runtime"] != runtime:
             raise ValueError("Inconsistent Ascend calibration runtime")
         if run["hardware"] != _hardware(run["runtime"]):
@@ -285,7 +299,7 @@ def _reviewed_profile(baseline: Path, device: str) -> dict[str, Any] | None:
     target = device.strip().casefold()
     if profiles is None:
         profile = load_baseline(baseline)
-        _validate_profile(profile)
+        _validate_profile(profile, allow_legacy=True)
         expected = profile["reference"]["runtime"]["device"]
         if not isinstance(expected, str) or not expected.strip():
             raise ValueError("Missing Ascend baseline device")
@@ -303,7 +317,7 @@ def _reviewed_profile(baseline: Path, device: str) -> dict[str, Any] | None:
     matched = None
     for key in profiles:
         profile = load_baseline(baseline, accelerator=key)
-        _validate_profile(profile)
+        _validate_profile(profile, allow_legacy=True)
         expected = profile["reference"]["runtime"]["device"]
         if (
             not isinstance(key, str)

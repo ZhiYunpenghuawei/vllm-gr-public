@@ -42,7 +42,7 @@ def _cpu_reference(
 def test_fused_qkv_fake_contract() -> None:
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the fake implementation
+    import vllm_ascend_native.compilation.qkv_fusion  # noqa: F401 - registers the fake implementation
 
     with FakeTensorMode():
         qkv = torch.empty((64, 4096), dtype=torch.bfloat16)
@@ -65,8 +65,8 @@ def test_fused_qkv_fake_contract() -> None:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_qkv_tile_boundaries() -> None:
-    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
-    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+    from vllm_ascend_native.ops.triton.qkv_kernel import _tile_rows
+    from vllm_ascend_native.runtime.soc import ASCEND_950_SOC
 
     def tile(tokens: int, cores: int = 64) -> int:
         result: int = _tile_rows(ASCEND_950_SOC, tokens, cores, 2048, 1024, 2)
@@ -85,8 +85,8 @@ def test_qkv_tile_boundaries() -> None:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_qkv_tile_fallback() -> None:
-    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
-    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+    from vllm_ascend_native.ops.triton.qkv_kernel import _tile_rows
+    from vllm_ascend_native.runtime.soc import ASCEND_950_SOC
 
     for soc in (220, 225):
         assert _tile_rows(soc, 128, 48, 2048, 1024, 2) == 0
@@ -133,8 +133,8 @@ def test_fused_qkv_geometry(
 ) -> None:
     import torch_npu
 
-    import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the real NPU operator
-    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC, is_a2_soc
+    import vllm_ascend_native.compilation.qkv_fusion  # noqa: F401 - registers the real NPU operator
+    from vllm_ascend_native.runtime.soc import ASCEND_950_SOC, is_a2_soc
 
     if not torch.npu.is_available():
         pytest.skip("NPU required")
@@ -203,7 +203,7 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
     from torch._inductor.pattern_matcher import PatternMatcherPass
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from vllm_gr.platforms.npu.qkv_fusion import (
+    from vllm_ascend_native.compilation.qkv_fusion import (
         QkNormRopeFusionPass,
         _trace_qkv_pattern,
         apply_qkv_patterns,
@@ -274,7 +274,7 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
         # Missing Ascend Triton is only fatal when the real FX graph matches.
         fusion = object.__new__(QkNormRopeFusionPass)
         fusion.patterns = patterns
-        monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.ops.qkv_kernel", None)
+        monkeypatch.setitem(sys.modules, "vllm_ascend_native.ops.triton.qkv_kernel", None)
 
         other = _trace_qkv_pattern(interleaved, inputs)
         fusion(other.graph)

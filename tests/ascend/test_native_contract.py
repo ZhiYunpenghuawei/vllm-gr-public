@@ -181,7 +181,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     )
     model = Mock()
     model.eval.return_value = model
-    from vllm_gr.platforms.npu import ops
+    from vllm_ascend_native import ops
 
     register_ops = event("register_ops")
     monkeypatch.setattr(ops, "register_model_ops", register_ops)
@@ -204,7 +204,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         def __init__(
             self, config: Any, local_rank: int, rank: int, init_method: str, is_driver_worker: bool
         ) -> None:
-            from vllm_gr.platforms.npu.platform import AscendPlatform
+            from vllm_ascend_native.platform import AscendPlatform
 
             self.vllm_config = config
             self.parallel_config = config.parallel_config
@@ -221,23 +221,27 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         WorkerBase=WorkerBase,
         WorkerWrapperBase=type("WorkerWrapperBase", (), {}),
     )
-    package = importlib.import_module("vllm_gr.platforms.npu")
     native_modules = (
-        "platform",
-        "runtime",
-        "model_runner",
-        "worker",
-        "input_batch",
-        "kv_cache",
-        "attention",
-        "memory",
+        "vllm_ascend_native.attention.metadata",
+        "vllm_ascend_native.attention.backend",
+        "vllm_ascend_native.attention.kv_cache",
+        "vllm_ascend_native.worker.model_runner",
+        "vllm_ascend_native.platform",
+        "vllm_ascend_native.runtime.runtime",
+        "vllm_ascend_native.worker.worker",
+        "vllm_ascend_native.worker.input_batch",
+        "vllm_ascend_native.runtime.memory",
+        "vllm_gr.platforms.npu.gr.runtime",
+        "vllm_gr.platforms.npu.gr.worker",
     )
-    for name in native_modules:
-        monkeypatch.delitem(sys.modules, f"vllm_gr.platforms.npu.{name}", raising=False)
+    for module_path in native_modules:
+        parent, _, name = module_path.rpartition(".")
+        package = importlib.import_module(parent)
+        monkeypatch.delitem(sys.modules, module_path, raising=False)
         monkeypatch.delattr(package, name, raising=False)
-    platform = importlib.import_module("vllm_gr.platforms.npu.platform")
-    runtime = importlib.import_module("vllm_gr.platforms.npu.runtime")
-    worker = importlib.import_module("vllm_gr.platforms.npu.worker")
+    platform = importlib.import_module("vllm_ascend_native.platform")
+    runtime = importlib.import_module("vllm_ascend_native.runtime.runtime")
+    worker = importlib.import_module("vllm_ascend_native.worker.worker")
     config = SimpleNamespace(
         additional_config={},
         parallel_config=SimpleNamespace(
@@ -271,6 +275,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         npu=npu,
         platform=platform.AscendPlatform,
         runtime=runtime,
+        gr_runtime=importlib.import_module("vllm_gr.platforms.npu.gr.runtime"),
         worker=worker.AscendWorker,
         config=config,
         distributed=distributed,
@@ -287,8 +292,10 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         events=events,
         state=state,
     )
-    for name in native_modules:
-        sys.modules.pop(f"vllm_gr.platforms.npu.{name}", None)
+    for module_path in native_modules:
+        parent, _, name = module_path.rpartition(".")
+        package = importlib.import_module(parent)
+        sys.modules.pop(module_path, None)
         if hasattr(package, name):
             delattr(package, name)
 
@@ -301,7 +308,7 @@ def test_registration_and_platform_operations(
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     assert register() is None
     monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr,vllm_gr_ascend")
-    assert register() == "vllm_gr.platforms.npu.platform.AscendPlatform"
+    assert register() == "vllm_ascend_native.platform.AscendPlatform"
     native.npu.device_count.return_value = 0
     assert register() is None
     monkeypatch.setitem(sys.modules, "torch_npu", None)
@@ -309,16 +316,19 @@ def test_registration_and_platform_operations(
     native.npu.set_device.assert_not_called()
     platform = native.platform
     platform.import_kernels()
-    from vllm_gr.platforms.npu import ops
+    from vllm_ascend_native import ops
 
-    layers = ModuleType("vllm_gr.platforms.npu.ops.layers")
+    layers = ModuleType("vllm_ascend_native.ops.layers")
     setattr(layers, "IR_PROVIDER", "gr_ascend")
-    monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.ops.layers", layers)
+    monkeypatch.setitem(sys.modules, "vllm_ascend_native.ops.layers", layers)
     monkeypatch.setattr(ops, "layers", layers, raising=False)
-    qkv_fusion = ModuleType("vllm_gr.platforms.npu.qkv_fusion")
-    monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.qkv_fusion", qkv_fusion)
+    qkv_fusion = ModuleType("vllm_ascend_native.compilation.qkv_fusion")
+    monkeypatch.setitem(sys.modules, "vllm_ascend_native.compilation.qkv_fusion", qkv_fusion)
     monkeypatch.setattr(
-        sys.modules["vllm_gr.platforms.npu"], "qkv_fusion", qkv_fusion, raising=False
+        importlib.import_module("vllm_ascend_native.compilation"),
+        "qkv_fusion",
+        qkv_fusion,
+        raising=False,
     )
     platform.import_ir_kernels()
     assert (platform._enum, platform.device_type, platform.dispatch_key, platform.dist_backend) == (
@@ -344,8 +354,18 @@ def test_registration_and_platform_operations(
 def test_platform_config(native: SimpleNamespace) -> None:
     platform = native.platform
     platform.apply_config_platform_defaults(native.config)
-    platform.check_and_update_config(native.config)
-    assert native.config.parallel_config.worker_cls == "vllm_gr.platforms.npu.worker.AscendWorker"
+    for worker_cls in (
+        "auto",
+        "vllm_gr.platforms.npu.worker.AscendWorker",
+        "vllm_gr.platforms.npu.backend.worker.worker.AscendWorker",
+        "vllm_ascend_native.worker.worker.AscendWorker",
+    ):
+        native.config.parallel_config.worker_cls = worker_cls
+        platform.check_and_update_config(native.config)
+        assert (
+            native.config.parallel_config.worker_cls
+            == "vllm_ascend_native.worker.worker.AscendWorker"
+        )
     for old in (
         "vllm_gr.v1.worker.npu.worker.AscendGRWorker",
         "vllm_ascend.worker.worker.NPUWorker",
@@ -415,7 +435,7 @@ def test_incompatible_versions(
 ) -> None:
     getattr(native, package).__version__ = version
     with pytest.raises(RuntimeError, match=message):
-        native.runtime.check_runtime()
+        native.gr_runtime.check_runtime()
 
 
 def test_public_runtime_versions_ignore_only_local_builds() -> None:
@@ -427,23 +447,23 @@ def test_public_runtime_versions_ignore_only_local_builds() -> None:
 
 
 def test_runtime_checks_cann_npu_and_hccl(native: SimpleNamespace) -> None:
-    native.runtime.check_runtime()
+    native.gr_runtime.check_runtime()
     native.cann.get_cann_version.return_value = "9.3.0_build"
-    assert native.runtime.check_runtime()["cann"] == "9.3.0_build"
+    assert native.gr_runtime.check_runtime()["cann"] == "9.3.0_build"
     native.cann.get_cann_version.return_value = None
     with pytest.raises(RuntimeError, match="CANN 9.3.0"):
-        native.runtime.check_runtime()
+        native.gr_runtime.check_runtime()
     native.cann.get_cann_version.return_value = "8.5.1"
     with pytest.raises(RuntimeError, match="CANN 9.3.0"):
-        native.runtime.check_runtime()
+        native.gr_runtime.check_runtime()
     native.cann.get_cann_version.return_value = "9.3.0"
     native.npu.is_available.return_value = False
     with pytest.raises(RuntimeError, match="No Ascend NPU"):
-        native.runtime.check_runtime()
+        native.gr_runtime.check_runtime()
     native.npu.is_available.return_value = True
     native.torch.distributed.is_backend_available.return_value = False
     with pytest.raises(RuntimeError, match="HCCL"):
-        native.runtime.check_runtime()
+        native.gr_runtime.check_runtime()
 
 
 def make_worker(native: SimpleNamespace, rank: int = 0) -> Any:
@@ -467,7 +487,9 @@ def test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent(
 def test_worker_startup_transport_and_readiness_rpc(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    worker = make_worker(native)
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
+
+    worker = AscendGRWorker(native.config, 0, 0, "local")
     # Avoid native plugin discovery while the fixture replaces vllm modules.
     monkeypatch.setitem(
         vars(sys.modules["vllm_gr.platforms"]), "current_gr_platform", worker.current_platform
@@ -520,7 +542,7 @@ def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
         )
         assert native.loader.get_model_loader.call_args.args[0].load_format == "dummy"
         assert native.config.load_config.load_format == "auto"
-        native.register_ops.assert_called_once_with("qwen3")
+        native.register_ops.assert_called_once_with(unquantized_moe=False)
         assert native.events.index("register_ops") < native.events.index("create_model")
         assert native.events[-3:] == ["empty_cache", "empty_cache", "config_exit"]
     finally:
@@ -682,15 +704,19 @@ def test_worker_rejects_gloo_fallback(native: SimpleNamespace) -> None:
 def test_platform_selects_native_eager_attention(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backend = type("AscendAttentionBackend", (), {"__module__": "vllm_gr.platforms.npu.attention"})
+    backend = type(
+        "AscendAttentionBackend",
+        (),
+        {"__module__": "vllm_ascend_native.attention.backend"},
+    )
     monkeypatch.setitem(
         sys.modules,
-        "vllm_gr.platforms.npu.attention",
+        "vllm_ascend_native.attention.backend",
         SimpleNamespace(AscendAttentionBackend=backend),
     )
     selector = SimpleNamespace(use_non_causal=False)
     assert native.platform.get_attn_backend_cls(None, selector) == (
-        "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+        "vllm_ascend_native.attention.backend.AscendAttentionBackend"
     )
     with pytest.raises(ValueError, match="Unsupported Ascend Attention backend"):
         native.platform.get_attn_backend_cls(SimpleNamespace(name="CUDA"), selector)
@@ -706,7 +732,7 @@ def test_model_construction_with_ascend_backend(
     construction = Mock(return_value=nullcontext())
     monkeypatch.setitem(
         sys.modules,
-        "vllm_gr.platforms.npu.compilation",
+        "vllm_ascend_native.compilation.compiler",
         SimpleNamespace(jit_model_construction=construction),
     )
     worker = make_worker(native)
