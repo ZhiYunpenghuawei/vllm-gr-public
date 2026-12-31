@@ -45,6 +45,8 @@ def resolve_options(config, *, model=None):
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
     resolved = dict(options)
+    if gr.deployment.npu_stable_projections:
+        resolved["stable_projections"] = True
     if canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head
         if model is not None and enabled:

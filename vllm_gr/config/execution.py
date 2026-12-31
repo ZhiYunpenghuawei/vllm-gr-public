@@ -52,15 +52,26 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if getattr(config.scheduler_config, "long_prefill_token_threshold", 0):
         raise ValueError("beam_search does not support partial Prefill scheduling")
     parallel = getattr(config, "parallel_config", None)
+    tp = getattr(parallel, "tensor_parallel_size", 1)
+    if tp != 1:
+        device = getattr(getattr(config, "device_config", None), "device_type", None)
+        if (
+            tp not in (2, 4, 8)
+            or device not in ("cuda", "npu")
+            or getattr(parallel, "distributed_executor_backend", None) != "mp"
+            or getattr(parallel, "nnodes", 1) != 1
+            or getattr(parallel, "world_size", tp) != tp
+            or getattr(parallel, "enable_expert_parallel", False)
+        ):
+            raise ValueError("Beam TP requires single-node CUDA or NPU, mp, TP=2/4/8 and no EP")
     for name in (
-        "tensor_parallel_size",
         "pipeline_parallel_size",
         "data_parallel_size",
         "decode_context_parallel_size",
         "prefill_context_parallel_size",
     ):
         if getattr(parallel, name, 1) != 1:
-            raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
+            raise ValueError("Asynchronous scheduling requires PP/DP/DCP/PCP=1")
     validate_gr_core_backend(config)
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")

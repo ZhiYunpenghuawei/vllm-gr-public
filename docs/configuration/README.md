@@ -272,6 +272,22 @@ in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
 The native Ray actor bypasses GR worker readiness checks, engine controls
 and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
+For single-node Beam tensor parallelism, set the native
+`tensor_parallel_size` in `GRLLM` or pass `--tensor-parallel-size` to
+`vllm serve --gr`. The default is 1. The experimental multi-device path
+accepts 2, 4 or 8 CUDA or Ascend devices with the multiprocessing executor
+and a dense, unquantized Qwen3 model. Use the same number of visible devices
+as ranks and start with `enforce_eager=True`. The head must use vLLM's
+original vocabulary layout. Attention head counts must support the requested
+partition. PP, engine DP, PCP and DCP stay at 1. EP and Ascend User KV
+are unavailable with Beam TP. Ascend TP workers default to
+`HCCL_DETERMINISTIC=true` unless the process already specifies a value.
+Different TP sizes can still change BF16 rounding and the order of close scores.
+On Ascend, set `gr.npu_stable_projections=true` for stable BF16 projections
+and fixed reduction order above two ranks.
+See [independent replicas](../serving/README.md#independent-http-replicas)
+for request routing.
+
 ### Beam graph execution
 
 Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
@@ -342,8 +358,10 @@ For Python integration, use the [configuration example](#python) and
 and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
-FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
+FP16 or BF16 with asynchronous scheduling and PP/DP/DCP/PCP all equal to
+one. TP defaults to 1. Dense Qwen3 also supports experimental single-node
+TP2, TP4 and TP8 with the multiprocessing executor. MoE requires TP1.
+The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
 adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.

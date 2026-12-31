@@ -135,6 +135,7 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    npu_stable_projections: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -196,6 +197,7 @@ class DeploymentOptions:
             "prefill_graph_enabled",
             "npu_stage_lm_head",
             "prefix_calibration",
+            "npu_stable_projections",
         ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")

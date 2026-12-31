@@ -58,12 +58,12 @@ allowlist and QKV kernel eligibility.
 
 These implementations diverge from the upstream files. Review the affected
 contract and port the relevant change manually. Preserve the native worker's
-single-rank lifecycle and the GR adapter boundary. Upstream paths below are
+per-rank lifecycle and the GR adapter boundary. Upstream paths below are
 relative to `vllm_ascend/`. All references use Apache-2.0.
 
 | vLLM-Ascend reference | Local scope | Focused test in `tests/ascend/` |
 | --- | --- | --- |
-| Platform, worker and attention contracts at `65cfb06d` | [Platform](platform.py), [worker](worker/worker.py) and [attention](attention/backend.py) implement the single-rank vLLM contracts locally. | `test_native_contract.py`, `test_npu_attention.py` |
+| Platform, worker and attention contracts at `65cfb06d` | [Platform](platform.py), [worker](worker/worker.py) and [attention](attention/backend.py) use vLLM's rank assignment and TP groups with HCCL. | `test_native_contract.py`, `test_npu_attention.py` |
 | `v0.30.0rc2` `ops/triton/linearnorm/split_qkv_rmsnorm_rope.py` | [QKV kernel](ops/triton/qkv_kernel.py) and [fusion pass](compilation/qkv_fusion.py) cover Qwen3 full-head NeoX RoPE with head size 128. | `test_qkv_fusion.py` |
 | `v0.34.0rc1` `compilation/compiler_interface.py`, `compilation/static_kernel.py`, `compilation/acl_graph.py` | [Compiler options](compilation/compiler.py) and [graph capture](graph/manager.py) use opt-in static and super kernels. | `test_compilation.py`, `test_acl_graph.py` |
 | `v0.34.0rc1` `ops/triton/rope.py` | [Rotary embedding](ops/layers.py) requires full RoPE and uses the native fallback when K is absent. | `test_layers.py` |

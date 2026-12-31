@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Translate native V2 scheduler frames into an eager single-rank input batch."""
+"""Translate native V2 scheduler frames into an eager rank-local input batch."""
 
 from __future__ import annotations
 

@@ -128,12 +128,20 @@ class GREngineCore(EngineCore):
         if not has_gr_config(vllm_config):
             raise ValueError("GREngineCore requires a resolved GR configuration")
         self._gr_shutdown_started = False
-        if GRConfig.from_vllm_config(vllm_config).user_kv.enabled:
+        gr = GRConfig.from_vllm_config(vllm_config)
+        if gr.user_kv.enabled:
             from vllm_gr.config.execution import validate_user_kv_startup
             from vllm_gr.platforms import get_current_gr_platform
 
             validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
         select_gr_scheduler(vllm_config)
+        if (
+            gr.beam_max_width is not None
+            and getattr(vllm_config.parallel_config, "tensor_parallel_size", 1) > 1
+        ):
+            from vllm_gr.v1.engine.beam_executor import BeamMultiprocExecutor
+
+            executor_class = BeamMultiprocExecutor
         self._gr_owns_startup_cleanup = True
 
         def create_executor(config):

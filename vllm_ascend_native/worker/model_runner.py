@@ -108,6 +108,8 @@ class StageAdapter(Protocol):
 class AscendModelRunner:
     """Native model execution; recommendation decisions remain caller-owned."""
 
+    stable_projections = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -252,6 +254,16 @@ class AscendModelRunner:
     def initialize_beam(self, settings, options, *, output_handler, sid_token_ids):
         if self.beam_provider is None:
             raise RuntimeError("Beam initialization requires a constraint provider")
+        self.stable_projections = options.get("stable_projections", False)
+        if self.stable_projections:
+            from vllm.distributed import get_tp_group
+
+            from ..ops.projections import install_stable_projections
+
+            install_stable_projections(self.get_model())
+            group = get_tp_group()
+            if group.world_size > 2:
+                group.device_communicator.stable_reductions = True
         self.beam_provider.initialize_beam(
             self, settings, options, output_handler=output_handler, sid_token_ids=sid_token_ids
         )

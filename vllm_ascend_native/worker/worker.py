@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 from collections.abc import Iterable
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
@@ -29,7 +30,7 @@ from vllm.v1.worker.workspace import (
 )
 
 from .. import require_v2_model_runner
-from ..platform import require_single_rank
+from ..platform import validate_parallel_config
 from ..runtime.memory import npu_memory_snapshot, profile_non_kv_memory
 from ..runtime.runtime import check_device, check_runtime, install_npu_allocator_compat
 from .model_runner import AscendModelRunner
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 class AscendWorker(WorkerBase):
     device: torch.device | None
-    # rc0 includes the PP transport in startup fingerprints. Native NPU is single-rank.
+    # The native startup fingerprint includes PP transport even at PP=1.
     _pp_transport: None = None
 
     def __init__(
@@ -74,9 +75,10 @@ class AscendWorker(WorkerBase):
             runner.shutdown()
 
     def init_device(self) -> None:
-        require_single_rank(self.parallel_config)
-        if self.rank != 0:
-            raise ValueError("A single-rank Ascend Worker requires rank 0")
+        validate_parallel_config(self.parallel_config)
+        tp = self.parallel_config.tensor_parallel_size
+        if not 0 <= self.rank < tp or not 0 <= self.local_rank < tp:
+            raise ValueError(f"Ascend rank and local rank must be in [0, {tp})")
         if self.device is not None:
             raise RuntimeError("The Ascend Worker is already initialized")
         if torch.distributed.is_initialized() or is_workspace_manager_initialized():
@@ -91,6 +93,11 @@ class AscendWorker(WorkerBase):
         device = torch.device("npu", visible_rank)
 
         try:
+            # Different BF16 reduction orders can change Beam cutoffs across
+            # repeated prompts. Scope the default to this TP worker's lifetime.
+            if tp > 1 and "HCCL_DETERMINISTIC" not in os.environ:
+                os.environ["HCCL_DETERMINISTIC"] = "true"
+                self._resources.callback(os.environ.pop, "HCCL_DETERMINISTIC", None)
             self.current_platform.set_device(device)
             self.device = device
             self._resources.callback(torch.npu.empty_cache)
@@ -103,7 +110,7 @@ class AscendWorker(WorkerBase):
             self._resources.callback(destroy_model_parallel)
             with set_current_vllm_config(self.vllm_config):
                 init_distributed_environment(
-                    world_size=1,
+                    world_size=tp,
                     rank=self.rank,
                     distributed_init_method=self.distributed_init_method,
                     local_rank=self.local_rank,
@@ -111,7 +118,7 @@ class AscendWorker(WorkerBase):
                 )
                 if torch.distributed.get_backend() != "hccl":
                     raise RuntimeError("Ascend distributed initialization did not select HCCL")
-                ensure_model_parallel_initialized(1, 1, 1, 1, backend="hccl")
+                ensure_model_parallel_initialized(tp, 1, 1, 1, backend="hccl")
                 set_random_seed(self.model_config.seed)
 
                 # Account for communication allocations before budgeting KV
