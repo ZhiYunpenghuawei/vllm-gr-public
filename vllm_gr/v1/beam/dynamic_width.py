@@ -222,6 +222,7 @@ class DynamicBeamState:
         *,
         is_last: bool = False,
         result_width: int | None = None,
+        shard: Any = None,
     ) -> dict[str, torch.Tensor]:
         """Select the next stage width, independently of its input width.
 
@@ -277,6 +278,8 @@ class DynamicBeamState:
             selected_scores = selected_scores.gather(1, order)
         token_ids = candidates.token_ids.reshape(self.batch_size, -1).gather(1, flat_indices)
         token_ids = token_ids.masked_fill(~torch.isfinite(selected_scores), 0)
+        if shard is not None:
+            shard.synchronize(token_ids, parents, selected_scores)
         history_index = parents[:, :, None].expand(
             self.batch_size, output_width, self.max_decode_steps
         )

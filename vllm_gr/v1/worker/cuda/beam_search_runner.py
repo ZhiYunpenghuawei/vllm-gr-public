@@ -659,6 +659,18 @@ class BeamSearchRunner:
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
             )
+        shard = getattr(self.workspace.execution_owner, "shard", None)
+        if shard is not None:
+            shard.synchronize(
+                self._selected_tokens,
+                self._selected_parents,
+                self._selected_scores,
+                self._selected_flat,
+                w["execute"],
+                w["reorder"],
+                w["next_completed"],
+                s["error_code"],
+            )
         ops._append_completed_kernel[(rows,)](
             token_ids,
             w["terminal_ranks"],

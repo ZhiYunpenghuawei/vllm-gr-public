@@ -528,6 +528,7 @@ class GPUBeamStageRunner:
         ):
             raise RuntimeError("Beam context already has an execution owner")
         self.worker, self.beam, self.bindings, self.backend = worker, beam, bindings, backend
+        self.shard = getattr(worker, "_gr_vocab_shard", None)
         self.binding = bindings[0]
         self.batch_view = beam.layout
         # Device indexing is part of Decode binding and must not upload a CPU
@@ -581,7 +582,7 @@ class GPUBeamStageRunner:
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        if backend is None and self.hooks.supports_transposed_head and self.shard is None:
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -634,6 +635,7 @@ class GPUBeamStageRunner:
         if (
             not self.gr_settings.head_slice
             or self.backend is None
+            or self.shard is not None
             or self.dynamic is not None
             or not hidden.is_contiguous()
         ):
@@ -871,6 +873,9 @@ class GPUBeamStageRunner:
         return int(cols) if use_slicing else 0
 
     def _decode_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        shard = getattr(self.worker, "_gr_vocab_shard", None)
+        if shard is not None:
+            return shard.project(hidden)
         logits = self._try_transposed_head_logits(hidden)
         if logits is not None:
             return logits
@@ -1067,7 +1072,39 @@ class GPUBeamStageRunner:
                             f"{expected} on {device}, got "
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
-                if self.backend is not None:
+                shard = self.shard
+                if shard is not None:
+                    from vllm_gr.v1.beam.distributed_topk import distributed_topk
+
+                    logits = model_output[:rows]
+                    ids = shard.token_ids
+                    eligible = None
+                    if self.backend is not None:
+                        table = current_backend(self.backend)
+                        logits, ids = shard.window(logits, *table.projected_vocab_window)
+                        eligible = table.shard_mask(
+                            ids,
+                            ConstraintMetadata(
+                                self.prefixes[:rows],
+                                self.temperatures[:rows],
+                                m.stage_index,
+                                candidate_width,
+                                self.trie_ids_by_width.get(layout.input_width),
+                            ),
+                        )
+                    selected = distributed_topk(
+                        logits,
+                        ids,
+                        self.temperatures[:rows],
+                        candidate_width,
+                        group=shard.group,
+                        eligible=eligible,
+                    )
+                    candidates[0].copy_(selected.token_ids)
+                    candidates[1].copy_(selected.logprobs)
+                    candidates[2].copy_(selected.valid_mask)
+                    self.counts[:rows].copy_(selected.valid_mask.sum(dim=1))
+                elif self.backend is not None:
                     hidden = self.hidden
                     # Recheck at the lookup boundary so a publication between
                     # Forward and sampling cannot reuse an old table workspace.
@@ -1403,7 +1440,7 @@ def get_stage_runner(
     if (
         torch.device(worker.device).type != "cuda"
         or not worker.vllm_config.scheduler_config.async_scheduling
-        or parallel.tensor_parallel_size != 1
+        or (parallel.tensor_parallel_size != 1 and getattr(worker, "_gr_vocab_shard", None) is None)
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or getattr(parallel, "decode_context_parallel_size", 1) != 1
@@ -1414,7 +1451,7 @@ def get_stage_runner(
         or cfg.beam_max_decode_steps < m.beam_params.max_tokens
     ):
         raise ValueError(
-            "persistent GR requires CUDA async, TP/PP/DP=1, FP16/BF16 and matching capacity"
+            "persistent GR requires CUDA async, PP/DP=1, a supported head, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
     current = current_backend(backend)

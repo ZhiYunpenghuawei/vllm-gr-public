@@ -96,7 +96,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
     def beam_kv_geometry(self, config):
         hf = config.model_config.hf_config
-        return hf.num_key_value_heads, hf.head_dim
+        return backend_config.local_kv_heads(config), hf.head_dim
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
         backend_config.validate_constraint_backend(device=device, dtype=dtype, max_top_k=max_top_k)
