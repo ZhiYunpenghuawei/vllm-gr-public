@@ -341,6 +341,20 @@ hook once vLLM offers an equivalent backend option before initialization.
 
 Risk: `high`; process roles: `worker`
 
+### GR-PATCH-027 - Ascend context-local experts
+
+Scope: `backend`; backend ID: `ascend`
+
+The dedicated Ascend worker enters
+`vllm_ascend_native.ops.moe.replicated_context_experts` during Qwen3 MoE
+construction with multiple context groups. Each TP group owns a complete
+set of experts. The Qwen3 module's factory receives a context size of one,
+and its expert group resolves to the TP group. Both bindings are restored
+on exit, including failed construction. During checkpoint loading, a scoped
+config copy keeps the expert weight filter on the same TP ranks. Retire
+this high-risk worker hook when upstream supports context-local expert
+groups in both model construction and checkpoint filtering.
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.

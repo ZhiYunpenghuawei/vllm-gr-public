@@ -77,13 +77,26 @@ def validate_gr_execution_runtime(config: Any) -> None:
             raise ValueError(
                 "Beam TP requires single-node CUDA or NPU, mp, TP=1/2/4/8 and PCP=1/2 (also 4 on NPU), up to 8 devices"
             )
-        if pcp > 1 and model_type != "qwen3":
-            raise ValueError("Beam PCP requires dense Qwen3")
+        if (
+            pcp > 1
+            and model_type != "qwen3"
+            and not (device == "npu" and model_type == "qwen3_moe")
+        ):
+            raise ValueError("Beam PCP requires Qwen3 or Ascend Qwen3 MoE")
         eager = getattr(model, "enforce_eager", False)
         if pcp > 1 and device == "cuda" and not eager:
             raise ValueError("CUDA Beam PCP requires eager execution")
-        if ep:
-            raise ValueError("Beam TP does not support expert parallelism")
+        if ep and (
+            tp == 1
+            or (pcp != 1 and device != "npu")
+            or model_type != "qwen3_moe"
+            or (device == "cuda" and not eager)
+            or getattr(parallel, "enable_eplb", False)
+            or getattr(parallel, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                "Beam TP with EP requires Qwen3 MoE, TP>1 and static linear placement (eager with PCP=1 on CUDA)"
+            )
     for name in (
         "pipeline_parallel_size",
         "data_parallel_size",

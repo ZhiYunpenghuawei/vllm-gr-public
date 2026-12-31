@@ -289,6 +289,20 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-027
+  scope: backend
+  backend_id: ascend
+  owner: vllm_ascend_native/ops/moe.py
+  installer: vllm_ascend_native.ops.moe.replicated_context_experts
+  activation: Only during Qwen3 MoE construction in dedicated Ascend workers with multiple context groups.
+  validator_or_test:
+  - tests/ascend/test_moe.py::test_pcp_expert_factory_preserves_tp_and_restores_on_failure
+  process_roles:
+  - worker
+  target: vllm.model_executor.models.qwen3_moe.FusedMoEFactory and get_ep_group
+  risk: high
+  contract: ascend-replicated-context-experts
+  removal_condition: The upstream Qwen3 MoE constructor and checkpoint filter accept independent expert groups per context.
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

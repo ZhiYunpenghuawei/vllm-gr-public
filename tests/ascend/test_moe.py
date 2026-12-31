@@ -10,6 +10,7 @@ import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -54,6 +55,47 @@ def _cpu_inputs(
         dtype=dtype,
     )
     return x, w13, w2, logits
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_pcp_expert_factory_preserves_tp_and_restores_on_failure(moe_module, monkeypatch):
+    from vllm.model_executor.models import qwen3_moe
+
+    def factory(**kwargs):
+        return kwargs
+
+    monkeypatch.setattr(qwen3_moe, "FusedMoEFactory", factory)
+    group = qwen3_moe.get_ep_group
+    from vllm.distributed import get_tp_group
+
+    with pytest.raises(RuntimeError, match="load failed"), moe_module.replicated_context_experts():
+        assert qwen3_moe.get_ep_group is get_tp_group
+        assert qwen3_moe.FusedMoEFactory(tp_size=4) == {"tp_size": 4, "pcp_size": 1}
+        raise RuntimeError("load failed")
+    assert qwen3_moe.FusedMoEFactory is factory
+    assert qwen3_moe.get_ep_group is group
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_replicated_ep_filter_uses_local_config_during_load(moe_module, monkeypatch):
+    from contextlib import nullcontext
+
+    import vllm.config
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, prefill_context_parallel_size=2, enable_ep_weight_filter=True
+        )
+    )
+    bind = Mock(side_effect=nullcontext)
+    monkeypatch.setattr(vllm.config, "set_current_vllm_config", bind)
+    with moe_module.expert_weight_context(config):
+        resolved = bind.call_args.args[0].parallel_config
+        assert resolved.prefill_context_parallel_size == 1
+        assert resolved.tensor_parallel_size == 4 and resolved.enable_ep_weight_filter
+        assert config.parallel_config.prefill_context_parallel_size == 2
 
 
 def _expert_reference(
@@ -106,7 +148,7 @@ def _layer(
 def _method(module: Any) -> Any:
     method = object.__new__(module.AscendUnquantizedFusedMoEMethod)
     torch.nn.Module.__init__(method)
-    method.moe = SimpleNamespace(has_bias=False)
+    method.moe = SimpleNamespace(has_bias=False, ep_size=2, ep_rank=0)
     return method
 
 
@@ -137,14 +179,20 @@ class _CPUVendor:
         assert expert_num == 4 and active_num == x.shape[0] * 2
         assert scale is None and quant_mode == -1 and row_idx_type == 0
         assert expert_tokens_num_type == 1 and expert_tokens_num_flag
-        assert active_expert_range == [0, 4]
+        first, limit = active_expert_range
         flat = expert_idx.flatten().long()
-        order = flat.argsort(stable=True)
+        remote = (flat < first) | (flat >= limit)
+        order = flat.masked_fill(remote, expert_num).argsort(stable=True)
         inverse = torch.empty_like(order)
         inverse[order] = torch.arange(order.numel())
         expanded = x.index_select(0, order // 2)
-        counts = torch.bincount(flat, minlength=expert_num)
-        assert counts.tolist() == [x.shape[0], 0, x.shape[0], 0]
+        inverse[remote] = -1
+        counts = torch.bincount(flat, minlength=expert_num)[first:limit]
+        if first == 0 and limit == expert_num:
+            assert counts.tolist() == [x.shape[0], 0, x.shape[0], 0]
+        else:
+            assert self.counts is not None
+            torch.testing.assert_close(counts, self.counts)
         self.counts = counts
         # Default row_idx_type=0: original flat route -> sorted row.
         return expanded, inverse.to(torch.int32), counts.to(torch.int32), None
@@ -167,7 +215,7 @@ class _CPUVendor:
         assert self.counts is not None
         torch.testing.assert_close(group_list, self.counts)
         values, weights = x[0], weight[0]
-        assert values.shape[1] == weights.shape[1] and weights.shape[0] == 4
+        assert values.shape[1] == weights.shape[1] and weights.shape[0] == group_list.numel()
         outputs = []
         start = 0
         for expert, count in enumerate(group_list.tolist()):
@@ -175,7 +223,8 @@ class _CPUVendor:
             if count:
                 outputs.append(values[start:stop] @ weights[expert])
             start = stop
-        assert start == values.shape[0]
+        if start < values.shape[0]:
+            outputs.append(values.new_full((len(values) - start, weights.shape[2]), float("nan")))
         return [torch.cat(outputs, dim=0)]
 
     def npu_swiglu(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -260,6 +309,116 @@ def test_expert_method_dispatch_contract_with_cpu_vendor(
     assert vendor.calls == ["routing", "gmm", "swiglu", "gmm", "unpermute"]
     expected = _expert_reference(x, w13, w2, logits, renormalize=renormalize, scaling=scaling)
     _assert_expert_accuracy(actual, expected)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_ep_graph_replays_changed_local_route_counts(moe_module: Any) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    x, w13, w2, logits = _cpu_inputs(7, torch.bfloat16)
+    device = torch.device("npu:0")
+    layer = _layer(moe_module, w13[:2].to(device), w2[:2].to(device), True, 1.0)
+    layer.expert_map = torch.tensor([0, 1, -1, -1], device=device, dtype=torch.int32)
+    x, logits = x.to(device), logits.to(device)
+    graph_method = _method(moe_module)
+    graph_method._static_ep = True
+    eager = _method(moe_module)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.inference_mode(), torch.npu.stream(stream):
+        graph_method.apply_monolithic(layer, x, logits)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            result = graph_method.apply_monolithic(layer, x, logits)
+        for experts in ((0, 1), (2, 3), (1, 3), (0, 2)):
+            logits.zero_()
+            for i in experts:
+                logits[:, i] = 1
+            graph.replay()
+            reference = eager.apply_monolithic(layer, x, logits)
+            _assert_expert_accuracy(result, reference.float().cpu())
+            if experts == (2, 3):
+                assert not result.any()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_local_ep_tiles_and_idle_output_replay() -> None:
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    from vllm_ascend_native.ops.triton.ep_routes import local_swiglu, prepare_routes
+
+    stream = torch.npu.Stream()
+    with torch.inference_mode(), torch.npu.stream(stream):
+        x = (
+            torch.randn(40, 1536, generator=torch.Generator().manual_seed(1363))
+            .bfloat16()
+            .to("npu:0")
+        )
+        weights = torch.rand(5, 8, device=x.device)
+        inverse = torch.arange(40, dtype=torch.int32, device=x.device)
+        down = torch.empty(40, 2048, dtype=x.dtype, device=x.device)
+        counts = torch.tensor([0, 1, 0], device=x.device)
+        local_swiglu(x, counts)
+        prepare_routes(inverse, weights, counts, down)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            result = local_swiglu(x, counts)
+            probs = prepare_routes(inverse, weights, counts, down)
+        for live in (0, 13, 40):
+            counts[1] = live
+            index = torch.arange(40, dtype=torch.int32, device=x.device)
+            index[live:] = -1
+            inverse.copy_(index)
+            down.fill_(float("nan") if not live else 1)
+            graph.replay()
+            assert torch.equal(result[:live], torch_npu.npu_swiglu(x)[:live])
+            assert torch.equal(inverse, index.clamp_min(0))
+            assert torch.equal(probs, weights.masked_fill(index.view_as(weights) < 0, 0).bfloat16())
+            assert torch.all(down[0] == int(bool(live)))
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("static_ep", [False, True])  # type: ignore[misc]
+def test_expert_parallel_dispatch_at_tied_cutoff(
+    moe_module: Any, monkeypatch: pytest.MonkeyPatch, static_ep: bool
+) -> None:
+    vendor = _CPUVendor()
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    x, w13, w2, logits = _cpu_inputs(7, torch.bfloat16)
+    # All experts tie for the second route after expert 2. Expert 0 wins.
+    logits.zero_()
+    logits[:, 2] = 1
+    method = _method(moe_module)
+    method._static_ep = static_ep
+    reference = method.apply_monolithic(_layer(moe_module, w13, w2, True, 1.0), x, logits)
+    contributions = []
+    for first in (0, 2):
+        method.moe.ep_rank = first // 2
+        owned = slice(first, first + 2)
+        layer = _layer(moe_module, w13[owned], w2[owned], True, 1.0)
+        layer.expert_map = torch.full((4,), -1, dtype=torch.int32)
+        layer.expert_map[owned] = torch.arange(2)
+        vendor.counts = torch.tensor([len(x), 0])
+        contributions.append(method.apply_monolithic(layer, x, logits))
+    torch.testing.assert_close(contributions[0] + contributions[1], reference)
+    if static_ep:
+        # Reuse the same two local experts and capacity after the routing
+        # histogram changes. First all slots are remote, then all are local.
+        for first in (0, 2):
+            logits.zero_()
+            logits[:, first : first + 2] = 1
+            vendor.counts = torch.tensor([0, 0] if first == 0 else [len(x), len(x)])
+            actual = method.apply_monolithic(layer, x, logits)
+            if first == 0:
+                assert not actual.any()
+            else:
+                expected = _expert_reference(x, w13, w2, logits, renormalize=True, scaling=1.0)
+                _assert_expert_accuracy(actual, expected)
 
 
 @pytest.mark.l2  # type: ignore[misc]

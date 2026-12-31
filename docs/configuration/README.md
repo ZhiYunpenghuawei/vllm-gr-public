@@ -314,6 +314,7 @@ gr:
 | `tensor_parallel_size` | Use 1, 2, 4 or 8 ranks. With TP enabled, select candidates from vocabulary shards and merge global Top-K before pruning across parents. |
 | `prefill_context_parallel_size` (PCP) | Use 1, 2 or 4 TP groups. The groups share long prompts and distribute Decode by default. Use TND Prefill buckets for PCP graphs. A missing bucket fails the request. Small inputs of at most 128 uncached rows can use replicated Prefill. |
 | `gr.beam_parallel_size` | Omit to follow PCP. Set 1 to replicate Decode, or set 2 or 4 with PCP at 1 for Decode-only sharding. When both sizes exceed 1 they must match and reuse the same groups. |
+| `enable_expert_parallel` | Assign whole Qwen3 MoE experts to ranks within each TP group. Requires TP greater than 1, linear placement and disabled expert load balancing. With PCP each group has a complete set of experts. |
 | `gr.npu_stable_projections` | Use stable BF16 projections and fixed rank order for sums with more than two TP ranks. Enable on both sides when comparing the same TP size and expert layout. |
 
 Allocate `TP * max(PCP, beam_parallel_size)` devices, at most eight. With
@@ -328,7 +329,8 @@ reorder close candidates even in stable mode. Check ordered predictions for
 your workload before switching. For independent requests see
 [HTTP replicas](../serving/README.md#independent-http-replicas).
 
-CUDA supports eager PCP2 on Qwen3 Dense.
+CUDA supports eager PCP2 on Qwen3 Dense and eager expert parallelism on
+Qwen3 MoE without PCP.
 Explicit Beam group sizing is specific to Ascend.
 
 ### Beam graph execution
@@ -403,7 +405,7 @@ and [token budgets](#batch-sizes-and-token-budgets) apply.
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and PP/DP/DCP all equal to
 one. TP defaults to 1. See [single-node Beam parallelism](#single-node-beam-parallelism)
-for Qwen3 Dense placement and graph support.
+for Qwen3 Dense and MoE placement and graph support.
 The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
 adds the resolved device memory target, Beam workspace capacity, reserved

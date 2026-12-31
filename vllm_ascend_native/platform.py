@@ -33,9 +33,11 @@ def validate_parallel_config(config: ParallelConfig) -> None:
         or config.pipeline_parallel_size != 1
         or config.data_parallel_size != 1
         or config.decode_context_parallel_size != 1
-        or config.enable_expert_parallel
+        or (config.enable_expert_parallel and tp == 1)
     ):
-        raise ValueError("Ascend requires single-node TP=1/2/4/8, PCP=1/2/4, PP/DP/DCP=1 and no EP")
+        raise ValueError(
+            "Ascend requires single-node TP=1/2/4/8, PCP=1/2/4, PP/DP/DCP=1 and EP only within TP"
+        )
 
 
 class AscendPlatform(Platform):

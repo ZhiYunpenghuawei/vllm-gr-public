@@ -27,14 +27,16 @@ class BeamVocabShard:
         group = get_tp_group()
         if (
             group.world_size != tp
-            or not projection_capabilities(model).direct_head
+            or not projection_capabilities(model).indexed_stage
             or type(model.logits_processor) is not LogitsProcessor
             or model.logits_processor.logits_as_input
             or model.lm_head.tp_size != group.world_size
             or model.lm_head.tp_rank != group.rank_in_group
             or model.lm_head.num_added_embeddings
         ):
-            raise ValueError("Beam TP requires a native sharded Qwen3 head without added tokens")
+            raise ValueError(
+                "Beam TP requires a native sharded Qwen3 or Qwen3 MoE head without added tokens"
+            )
         return cls(model, group, runner.vllm_config.model_config.get_vocab_size())
 
     def __init__(self, model: Any, group: Any, vocab_size: int) -> None:

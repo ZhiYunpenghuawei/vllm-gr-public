@@ -1070,7 +1070,7 @@ def test_beam_tp_requires_one_local_group(device: str) -> None:
             validate_gr_execution_runtime(config)
 
 
-def test_beam_context_groups() -> None:
+def test_beam_context_and_expert_groups() -> None:
     from vllm_gr.config.execution import validate_gr_execution_runtime
 
     parallel = SimpleNamespace(
@@ -1088,6 +1088,28 @@ def test_beam_context_groups() -> None:
         parallel_config=parallel,
     )
     validate_gr_execution_runtime(config)
+    parallel.enable_expert_parallel = True
+    with pytest.raises(ValueError, match="EP requires"):
+        validate_gr_execution_runtime(config)
+    model.hf_config.model_type = "qwen3_moe"
+    validate_gr_execution_runtime(config)
+    model.enforce_eager = False
+    validate_gr_execution_runtime(config)
+    parallel.expert_placement_strategy = "round_robin"
+    with pytest.raises(ValueError, match="static linear placement"):
+        validate_gr_execution_runtime(config)
+    parallel.expert_placement_strategy = "linear"
+    parallel.enable_expert_parallel = False
+    parallel.prefill_context_parallel_size = 4
+    parallel.world_size = 8
+    validate_gr_execution_runtime(config)
+    parallel.enable_expert_parallel = True
+    parallel.prefill_context_parallel_size = 1
+    parallel.world_size = 2
+    validate_gr_execution_runtime(config)
+    parallel.enable_eplb = True
+    with pytest.raises(ValueError, match="static linear placement"):
+        validate_gr_execution_runtime(config)
 
 
 def test_gr_runtime_rejects_multimodal_models() -> None:

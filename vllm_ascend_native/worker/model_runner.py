@@ -157,11 +157,10 @@ class AscendModelRunner:
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
-        if (
-            config.hf_config.model_type == "qwen3_moe"
-            and self.vllm_config.parallel_config.tensor_parallel_size != 1
-        ):
-            raise NotImplementedError("Ascend Qwen3 MoE requires TP=1")
+        parallel = getattr(self.vllm_config, "parallel_config", None)
+        moe = config.hf_config.model_type == "qwen3_moe"
+        if getattr(parallel, "enable_expert_parallel", False) and not moe:
+            raise NotImplementedError("Ascend EP requires Qwen3 MoE")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm.config import CompilationMode
@@ -201,8 +200,17 @@ class AscendModelRunner:
                 DeviceMemoryProfiler(self.device) as profile,
                 set_default_torch_dtype(model_config.dtype),
             ):
+                parallel = getattr(self.vllm_config, "parallel_config", None)
+                replicated = (
+                    model_config.hf_config.model_type == "qwen3_moe"
+                    and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+                )
                 with target_device, ExitStack() as construction:
                     compilation = self.vllm_config.compilation_config
+                    if replicated:
+                        from ..ops.moe import replicated_context_experts
+
+                        construction.enter_context(replicated_context_experts())
                     if (
                         compilation.mode == CompilationMode.VLLM_COMPILE
                         and compilation.backend == AscendPlatform.get_compile_backend()
@@ -213,7 +221,12 @@ class AscendModelRunner:
                     model = loader.create_model(
                         vllm_config=self.vllm_config, model_config=model_config
                     )
-                loader.load_weights(model, model_config)
+                with ExitStack() as loading:
+                    if replicated and getattr(parallel, "enable_expert_parallel", False):
+                        from ..ops.moe import expert_weight_context
+
+                        loading.enter_context(expert_weight_context(self.vllm_config))
+                    loader.load_weights(model, model_config)
                 gc.collect()
                 torch.npu.empty_cache()
                 process_weights_after_loading(model, model_config, target_device)

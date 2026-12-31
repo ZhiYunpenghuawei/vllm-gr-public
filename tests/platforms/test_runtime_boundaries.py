@@ -201,9 +201,14 @@ def test_native_ascend_owns_model_admission() -> None:
         model.hf_config.model_type = name
         runner._validate_model()
     config.parallel_config.tensor_parallel_size = 2
-    with pytest.raises(NotImplementedError, match="MoE requires TP=1"):
-        runner._validate_model()
+    model.enforce_eager = False
+    runner._validate_model()
+    config.parallel_config.enable_expert_parallel = True
+    runner._validate_model()
     model.hf_config.model_type = "qwen3"
+    with pytest.raises(NotImplementedError, match="EP requires"):
+        runner._validate_model()
+    config.parallel_config.enable_expert_parallel = False
     runner._validate_model()
     model.hf_config.model_type = "unknown"
     with pytest.raises(NotImplementedError):
