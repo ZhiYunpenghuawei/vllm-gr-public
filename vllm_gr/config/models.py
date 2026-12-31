@@ -135,6 +135,7 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    sequence_parallel: bool = False
     beam_parallel_size: int | None = None
     npu_stable_projections: bool = False
 
@@ -202,6 +203,7 @@ class DeploymentOptions:
             "prefill_graph_enabled",
             "npu_stage_lm_head",
             "prefix_calibration",
+            "sequence_parallel",
             "npu_stable_projections",
         ):
             if type(getattr(self, key)) is not bool:

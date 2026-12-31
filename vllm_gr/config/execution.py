@@ -31,6 +31,20 @@ def validate_gr_execution_config(config: Any) -> None:
             raise ValueError("gr.beam_parallel_size requires Ascend")
         if bp > 1 and config.parallel_config.prefill_context_parallel_size != bp:
             raise ValueError("gr.beam_parallel_size does not match the worker group")
+    if gr.deployment.sequence_parallel:
+        parallel = config.parallel_config
+        passes = getattr(getattr(config, "compilation_config", None), "pass_config", None)
+        if (
+            parallel.tensor_parallel_size <= 1
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+            or (not config.model_config.enforce_eager and config.device_config.device_type != "npu")
+            or config.model_config.hf_config.model_type not in ("qwen3", "qwen3_moe")
+            or getattr(passes, "enable_sp", False)
+            or getattr(parallel, "use_sequence_parallel_moe", False)
+        ):
+            raise ValueError(
+                "gr.sequence_parallel requires Qwen3 TP without PCP or native SP (eager on CUDA)"
+            )
 
 
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:

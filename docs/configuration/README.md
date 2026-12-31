@@ -315,6 +315,7 @@ gr:
 | `prefill_context_parallel_size` (PCP) | Use 1, 2 or 4 TP groups. The groups share long prompts and distribute Decode by default. Use TND Prefill buckets for PCP graphs. A missing bucket fails the request. Small inputs of at most 128 uncached rows can use replicated Prefill. |
 | `gr.beam_parallel_size` | Omit to follow PCP. Set 1 to replicate Decode, or set 2 or 4 with PCP at 1 for Decode-only sharding. When both sizes exceed 1 they must match and reuse the same groups. |
 | `enable_expert_parallel` | Assign whole Qwen3 MoE experts to ranks within each TP group. Requires TP greater than 1, linear placement and disabled expert load balancing. With PCP each group has a complete set of experts. |
+| `gr.sequence_parallel` | Shard long residuals and normalization across TP ranks. Requires TP greater than 1 and a single group, with native SP disabled. Short inputs below 1,024 rows keep the ordinary TP reduction. |
 | `gr.npu_stable_projections` | Use stable BF16 projections and fixed rank order for sums with more than two TP ranks. Enable on both sides when comparing the same TP size and expert layout. |
 
 Allocate `TP * max(PCP, beam_parallel_size)` devices, at most eight. With
@@ -330,7 +331,7 @@ your workload before switching. For independent requests see
 [HTTP replicas](../serving/README.md#independent-http-replicas).
 
 CUDA supports eager PCP2 on Qwen3 Dense and eager expert parallelism on
-Qwen3 MoE without PCP.
+Qwen3 MoE without PCP. Use eager execution for CUDA sequence parallelism.
 Explicit Beam group sizing is specific to Ascend.
 
 ### Beam graph execution

@@ -1112,6 +1112,34 @@ def test_beam_context_and_expert_groups() -> None:
         validate_gr_execution_runtime(config)
 
 
+def test_sequence_parallel_requires_one_owner_for_row_reduction() -> None:
+    from vllm_gr.config.execution import validate_gr_execution_config
+
+    raw = fixed_beam_mapping("", enabled=False)
+    raw["gr"].update(beam_graph_enabled=False, sequence_parallel=True)
+    host = config_host({GR_CONFIG_KEY: raw})
+    host.device_config = SimpleNamespace(device_type="npu")
+    host.model_config.hf_config.model_type = "qwen3"
+    host.model_config.enforce_eager = True
+    host.parallel_config = SimpleNamespace(
+        tensor_parallel_size=2, distributed_executor_backend="mp"
+    )
+    validate_gr_execution_config(host)
+    host.model_config.enforce_eager = False
+    validate_gr_execution_config(host)
+    host.device_config.device_type = "cuda"
+    with pytest.raises(ValueError, match="gr.sequence_parallel"):
+        validate_gr_execution_config(host)
+    host.device_config.device_type = "npu"
+    host.compilation_config = SimpleNamespace(pass_config=SimpleNamespace(enable_sp=True))
+    with pytest.raises(ValueError, match="gr.sequence_parallel"):
+        validate_gr_execution_config(host)
+    host.compilation_config.pass_config.enable_sp = False
+    host.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="gr.sequence_parallel"):
+        validate_gr_execution_config(host)
+
+
 def test_gr_runtime_rejects_multimodal_models() -> None:
     from vllm_gr.config.execution import validate_gr_execution_runtime
 

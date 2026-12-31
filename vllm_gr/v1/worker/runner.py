@@ -17,6 +17,9 @@ def close_gr_attention(runner: Any) -> None:
     runner._gr_loaded_config = None
     runner._gr_attention_layers = ()
     runner._gr_vocab_shard = None
+    if (cleanup := getattr(runner, "_gr_sequence_parallel", None)) is not None:
+        cleanup.close()
+        runner._gr_sequence_parallel = None
 
 
 def initialize_gr_attention(runner: Any) -> None:
@@ -68,6 +71,12 @@ def initialize_gr_attention(runner: Any) -> None:
                 "GR attention backend CUSTOM selected but no Beam attention layers were "
                 "constructed: the platform attention seam misrouted this engine to native attention"
             )
+    if gr.deployment.sequence_parallel:
+        from vllm.distributed import get_tp_group
+
+        from vllm_gr.v1.beam.sequence_parallel import install_sequence_parallel
+
+        runner._gr_sequence_parallel = install_sequence_parallel(runner.get_model(), get_tp_group())
     runner._gr_loaded_config = gr
     runner._gr_attention_layers = tuple(layers)
     runner._gr_ready = True
@@ -97,6 +106,8 @@ def load_gr_model(original, *, close_runtime=None):
             return result
         except BaseException:
             from vllm_gr.v1.worker.model_runner_patch import close_constraint_backend
+
+            close_gr_attention(self)
 
             try:
                 if close_runtime is not None:
