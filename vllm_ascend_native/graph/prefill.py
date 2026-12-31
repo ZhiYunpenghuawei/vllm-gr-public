@@ -47,6 +47,22 @@ def parse_bsnd_specs(raw, buckets):
 
 
 @dataclass
+class FinalQuery:
+    """B1 Beam only consumes the last real row, even in a padded bucket."""
+
+    # The A2 FIA kernel switches reduction order at 16 queries and below.
+    rows = 32
+    last: torch.Tensor
+    offset: torch.Tensor
+    kv_length: int
+
+    def bind(self, total: int, length: int) -> None:
+        self.last.fill_(total - 1)
+        self.offset.fill_(min(total, self.rows) - 1)
+        self.kv_length = length + max(0, self.rows - total)
+
+
+@dataclass
 class PrefillGraph:
     layout: str
     capacity: int
@@ -69,6 +85,7 @@ class PrefillGraph:
     zero_cache: PagedKVCache | None = field(default=None, repr=False)
     partition: PrefillPartition | None = None
     query_table: torch.Tensor | None = None
+    final_query: FinalQuery | None = None
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -154,7 +171,14 @@ class PrefillGraph:
         import torch_npu
 
         serving = torch.npu.current_stream()
-        signature = (serving, tuple(q_ends), tuple(kv_lens), graph_tensor_binding(block_table))
+        tail = self.final_query
+        signature = (
+            serving,
+            tuple(q_ends),
+            tuple(kv_lens),
+            graph_tensor_binding(block_table),
+            tail.kv_length if tail else None,
+        )
         # Replay copies live page IDs into the same bound table before this call.
         if signature == self._last_update_signature:
             return
@@ -169,6 +193,12 @@ class PrefillGraph:
                     actual_seq_kvlen=kv_lens,
                     block_table=block_table,
                 )
+                if tail is not None and args["query"].shape[0] == tail.rows:
+                    runtime.update(
+                        actual_seq_qlen=[tail.rows],
+                        actual_seq_kvlen=[tail.kv_length],
+                        block_table=block_table[:1],
+                    )
                 torch.npu.graph_task_update_begin(stream, handle)
                 with _cleanup_on_graph_error(torch.npu.graph_task_update_end, stream):
                     torch_npu.npu_fused_infer_attention_score_v2.out(**runtime)
@@ -250,7 +280,7 @@ class PrefillGraphMixin:
                 dummy_slots.extend(range(page * cache.block_size, page * cache.block_size + length))
                 page += pages
             entry.slots.copy_(torch.tensor(dummy_slots, dtype=torch.int32, device=self.device))
-        if layout == "TND":
+        if layout == "TND" and getattr(self.runner, "partition_prefill", True):
             entry.partition = PrefillPartition.for_config(
                 getattr(self.runner, "vllm_config", None), total
             )
@@ -270,7 +300,13 @@ class PrefillGraphMixin:
             else (layout, total, batch if layout == "BSND" else 0)
         )
         self.prefill[key] = entry
-        self._capture(entry, metadata)
+        if entry.partition is not None and entry.partition.paired and total >= 2048:
+            from ..attention.overlap import overlap_projections
+
+            with overlap_projections(self.runner.get_model(), entry):
+                self._capture(entry, metadata)
+        else:
+            self._capture(entry, metadata)
         if layout == "BSND":
             entry.compact = torch.empty_like(entry.output)
 
@@ -422,6 +458,8 @@ class PrefillGraphMixin:
                         device=self.device,
                     )
                 )
+            if entry.final_query is not None:
+                entry.final_query.bind(total, metadata.seq_lens[0])
             q_ends, kv_lens, table = entry.local_layout(q_ends, kv_lens, table)
             try:
                 entry.update(self.update_stream, q_ends, kv_lens, table)

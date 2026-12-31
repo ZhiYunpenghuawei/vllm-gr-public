@@ -23,8 +23,14 @@ def require_beam_config(config: object) -> GRConfig:
 
 def validate_gr_execution_config(config: Any) -> None:
     """Reject unsupported Asynchronous scheduling runtimes before native/Worker request allocation."""
-    require_beam_config(config)
+    gr = require_beam_config(config)
     validate_gr_execution_runtime(config)
+    bp = gr.deployment.beam_parallel_size
+    if bp is not None:
+        if getattr(getattr(config, "device_config", None), "device_type", None) != "npu":
+            raise ValueError("gr.beam_parallel_size requires Ascend")
+        if bp > 1 and config.parallel_config.prefill_context_parallel_size != bp:
+            raise ValueError("gr.beam_parallel_size does not match the worker group")
 
 
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:

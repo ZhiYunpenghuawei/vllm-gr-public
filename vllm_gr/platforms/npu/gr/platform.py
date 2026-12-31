@@ -28,6 +28,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     beam_attention_backend_cls = "vllm_ascend_native.attention.backend.AscendAttentionBackend"
     default_use_v2_model_runner = True
     default_worker_decision = True
+    inline_beam_mp_replies = True
     requires_beam_only = True
     requires_custom_beam_attention = True
     supports_unconstrained = True

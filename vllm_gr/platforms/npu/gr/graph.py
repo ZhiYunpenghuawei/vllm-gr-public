@@ -22,6 +22,8 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
     deployment = gr.deployment
     pcp = getattr(getattr(config, "parallel_config", None), "prefill_context_parallel_size", 1)
+    if (deployment.beam_parallel_size or 1) > 1:
+        pcp = 1
     table = runtime_constraint_table(gr)
     settings = GraphSettings(
         max_batch=beam_capacity(gr, config.scheduler_config)[0],

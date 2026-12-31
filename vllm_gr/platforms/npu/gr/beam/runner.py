@@ -608,6 +608,7 @@ class AscendBeamExecution:
             self._prefix_lens,
             self.suffix.caches,
             step,
+            suffix_storage=self.suffix.storage,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
         positions = self._decode_positions[step]

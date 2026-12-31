@@ -9,20 +9,36 @@ from ...runtime.soc import get_vector_core_count
 
 
 @triton.jit
-def _scatter_runs(K, V, KC, VC, SLOTS, limit, TILES: tl.constexpr, CORES: tl.constexpr):
+def _scatter_runs(
+    K,
+    V,
+    KC,
+    VC,
+    SLOTS,
+    limit,
+    TILES: tl.constexpr,
+    CORES: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STRIDE: tl.constexpr,
+):
     # Every 8-row group may cross a request boundary, an unrelated page
     # or the seam between real and masked rows. Read all slots on device.
     rows = tl.arange(0, 8)
-    cols = tl.arange(0, 1024)
-    lanes = tl.arange(0, 8192)
+    cols = tl.arange(0, WIDTH)
+    lanes = tl.arange(0, 8 * WIDTH)
     for t in tl.range(tl.program_id(0), TILES, CORES):
         row = t * 8
         first = tl.load(SLOTS + row)
         mapping = tl.load(SLOTS + row + rows)
         broken = tl.sum((mapping != first + rows).to(tl.int32), axis=0)
         if (first >= 0) & (first.to(tl.int64) <= limit - 8) & (broken == 0):
-            source = row * 1024 + lanes
-            target = first.to(tl.int64) * 1024 + lanes
+            if STRIDE == WIDTH:
+                source = row * WIDTH + lanes
+            else:
+                # AllGather transports [row, K/V, head, dim]. Read that
+                # layout directly without materializing separate K/V planes.
+                source = (row + lanes // WIDTH) * STRIDE + lanes % WIDTH
+            target = first.to(tl.int64) * WIDTH + lanes
             key = tl.load(K + source)
             value = tl.load(V + source)
             tl.store(KC + target, key)
@@ -31,8 +47,8 @@ def _scatter_runs(K, V, KC, VC, SLOTS, limit, TILES: tl.constexpr, CORES: tl.con
             for i in tl.range(8):
                 slot = tl.load(SLOTS + row + i)
                 if (slot >= 0) & (slot < limit):
-                    src = (row + i) * 1024 + cols
-                    dst = slot.to(tl.int64) * 1024 + cols
+                    src = (row + i) * STRIDE + cols
+                    dst = slot.to(tl.int64) * WIDTH + cols
                     tl.store(KC + dst, tl.load(K + src))
                     tl.store(VC + dst, tl.load(V + src))
 
@@ -49,8 +65,26 @@ def scatter_bf16_rows(
     """Scatter validated BF16 tiles below an exclusive, caller-owned write limit."""
     if not 0 <= writable_slots <= key_cache.shape[0] * 128:
         raise ValueError("Writable slot limit exceeds the physical KV cache")
+    width = key.shape[-2] * key.shape[-1]
+    if (
+        width not in (128, 256, 512, 1024)
+        or key.shape[0] % 8
+        or key.stride() != value.stride()
+        or key.stride(0) not in (width, 2 * width)
+        or key.stride()[1:] != (key.shape[-1], 1)
+    ):
+        raise ValueError("Expected equal planar or interleaved BF16 KV tiles")
     tiles = key.shape[0] // 8
     cores = min(tiles, get_vector_core_count(key.get_device()))
     _scatter_runs[(cores, 1, 1)](
-        key, value, key_cache, value_cache, slots, writable_slots, tiles, cores
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slots,
+        writable_slots,
+        tiles,
+        cores,
+        width,
+        key.stride(0),
     )

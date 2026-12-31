@@ -53,6 +53,7 @@ class GRPlatform(Platform):
     enable_sliced_logits_patch = True
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
+    inline_beam_mp_replies = False
     requires_beam_only = False
     requires_custom_beam_attention = False
     worker_shutdown_timeout: int | None = None

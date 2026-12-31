@@ -785,6 +785,58 @@ def test_native_yaml_types_match_cli_and_python(
     assert from_cli.model == str(tmp_path)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "pcp, bp, physical, override",
+    [(1, None, 1, None), (2, None, 2, None), (2, 1, 2, 1), (1, 2, 2, 2), (4, 4, 4, None)],
+)
+def test_beam_parallel_group_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pcp: int,
+    bp: int | None,
+    physical: int,
+    override: int | None,
+) -> None:
+    settings = dict(
+        constraint_mode="none",
+        beam_width=[8, 8, 8],
+        candidate_width=[8, 8, 8],
+        beam_parallel_size=bp,
+    )
+    cli = _parser().parse_args(
+        [
+            "serve",
+            str(tmp_path),
+            "--prefill-context-parallel-size",
+            str(pcp),
+            "--gr-config",
+            json.dumps(settings),
+        ]
+    )
+    cli_args = _serve_engine_args(monkeypatch, cli)
+    python_args = prepared_engine_args(
+        model=str(tmp_path), prefill_context_parallel_size=pcp, gr=settings
+    )
+    for args in (cli_args, python_args):
+        assert args.prefill_context_parallel_size == physical
+        assert GRConfig.from_vllm_config(args).deployment.beam_parallel_size == override
+
+
+def test_invalid_beam_group_size(tmp_path: Path) -> None:
+    for bp in (True, 0, 3, 4):
+        with pytest.raises(ValueError, match="beam_parallel_size"):
+            prepared_engine_args(
+                model=str(tmp_path),
+                prefill_context_parallel_size=2,
+                gr=dict(
+                    constraint_mode="none",
+                    beam_width=[8, 8, 8],
+                    candidate_width=[8, 8, 8],
+                    beam_parallel_size=bp,
+                ),
+            )
+
+
 @pytest.mark.parametrize("selector", ["flash_wide", "flash_sliced"])  # type: ignore[misc]
 def test_topk_selection_reaches_cli_and_python_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str

@@ -7,6 +7,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -177,5 +178,19 @@ def prepare_engine_settings(
         worker_decision_default=get_current_gr_platform(required=False).default_worker_decision
         or None,
     )
+    # Prefill and Decode reuse a single group of TP replicas. Resolve the
+    # physical process count before native vLLM creates its parallel config.
+    bp = cfg.deployment.beam_parallel_size
+    if bp is not None and bp > 1:
+        if cfg.beam_max_width is None:
+            raise ValueError("gr.beam_parallel_size requires gr.beam_width")
+        pcp = values.get("prefill_context_parallel_size", 1)
+        if pcp == 1:
+            values["prefill_context_parallel_size"] = bp
+        elif pcp == bp:
+            # Both phases use the group. Canonicalize to the default mode.
+            cfg = replace(cfg, deployment=replace(cfg.deployment, beam_parallel_size=None))
+        else:
+            raise ValueError("gr.beam_parallel_size must match PCP when both sizes exceed 1")
     values["additional_config"] = {**additional, GR_CONFIG_KEY: gr_config_to_mapping(cfg)}
     return values, host, port

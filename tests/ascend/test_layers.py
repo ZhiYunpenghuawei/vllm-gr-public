@@ -88,6 +88,34 @@ def _rotary_reference(
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("width", [32, 128])  # type: ignore[misc]
+def test_sharded_add_rms_norm_matches_full_beam(width: int) -> None:
+    import torch_npu
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    from vllm_ascend_native.ops.layers import ascend_fused_add_rms_norm
+
+    if not torch.npu.is_available():
+        pytest.skip("Ascend device is required")
+    generator = torch.Generator().manual_seed(1363)
+
+    def values(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=generator).bfloat16().to("npu:0")
+
+    x, residual, weight = values(width, 2048), values(width, 2048), values(2048)
+    expected, _, summed = torch_npu.npu_add_rms_norm(x, residual, weight, 1e-6)
+    # PCP4 crosses the small-row kernel boundary at width 128. A smaller
+    # unsharded beam must still keep the original small-row rounding.
+    shard = slice(width // 4, width // 2)
+    context = ForwardContext({}, {}, {}, additional_kwargs={"ascend_unsharded_rows": width})
+    with override_forward_context(context):
+        actual, updated = ascend_fused_add_rms_norm.impl_fn(x[shard], residual[shard], weight, 1e-6)
+    assert torch.equal(actual, expected[shard])
+    assert torch.equal(updated, summed[shard])
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 def test_dense_layers_against_cpu_reference(dtype: torch.dtype) -> None:
     import torch_npu  # noqa: F401

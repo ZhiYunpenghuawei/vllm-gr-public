@@ -76,7 +76,13 @@ class DecodeGraphMixin:
             warmup_first_slot_reorder(bank)
         slots = torch.arange(batch, dtype=torch.int32, device=self.device)
         metadata = BeamDecodeMetadata(
-            table, lengths, bank.caches, 0, step_tensor=step, beam_slots=slots
+            table,
+            lengths,
+            bank.caches,
+            0,
+            step_tensor=step,
+            beam_slots=slots,
+            suffix_storage=bank.storage,
         )
         entry = DecodeGraph(
             torch.zeros(rows, dtype=torch.long, device=self.device),

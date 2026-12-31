@@ -135,6 +135,7 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    beam_parallel_size: int | None = None
     npu_stable_projections: bool = False
 
     @classmethod
@@ -147,6 +148,10 @@ class DeploymentOptions:
         return cls(**data)
 
     def __post_init__(self) -> None:
+        if self.beam_parallel_size is not None and (
+            type(self.beam_parallel_size) is not int or self.beam_parallel_size not in (1, 2, 4)
+        ):
+            raise ValueError("gr.beam_parallel_size must be null, 1, 2 or 4")
         if self.beam_batch_sizes is None:
             object.__setattr__(self, "beam_batch_sizes", DEFAULT_BEAM_BATCH_SIZES)
         for key in (

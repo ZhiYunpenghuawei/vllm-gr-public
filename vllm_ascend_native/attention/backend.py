@@ -153,6 +153,25 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                     metadata.slot_mapping,
                     owner.num_blocks,
                 )
+            elif (
+                partition is not None
+                and partition.paired
+                and metadata.graph_prefill is not None
+                and key.dtype == torch.bfloat16
+                and key.shape[0] % 8 == 0
+                and key.shape[-2] in (1, 2, 4, 8)
+                and key.shape[-1] == block_size == 128
+            ):
+                from ..ops.triton.scatter_runs import scatter_bf16_rows
+
+                scatter_bf16_rows(
+                    key,
+                    value,
+                    key_cache,
+                    value_cache,
+                    metadata.slot_mapping,
+                    writable_slots=key_cache.shape[0] * block_size,
+                )
             else:
                 torch_npu.npu_scatter_pa_kv_cache(
                     key=key.contiguous(),
@@ -188,6 +207,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             else:
                 query_ends = list(metadata.query_start_loc[1:])
                 lengths = list(metadata.seq_lens)
+                tail = getattr(entry, "final_query", None)
+                if tail is not None and query.shape[0] == tail.rows:
+                    query_ends, lengths = [tail.rows], [tail.kv_length]
+                    block_table = block_table[:1]
                 if partition is not None and entry is None:
                     query_ends, lengths, block_table = partition.query_layout(
                         metadata.query_start_loc, metadata.seq_lens, block_table

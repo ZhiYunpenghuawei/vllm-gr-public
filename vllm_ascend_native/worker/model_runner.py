@@ -108,6 +108,8 @@ class StageAdapter(Protocol):
 class AscendModelRunner:
     """Native model execution; recommendation decisions remain caller-owned."""
 
+    partition_prefill = True
+    partition_decode = True
     stable_projections = False
 
     def __init__(
@@ -254,6 +256,9 @@ class AscendModelRunner:
     def initialize_beam(self, settings, options, *, output_handler, sid_token_ids):
         if self.beam_provider is None:
             raise RuntimeError("Beam initialization requires a constraint provider")
+        bp = options.get("beam_parallel_size")
+        self.partition_prefill = bp is None or bp == 1
+        self.partition_decode = bp != 1
         self.stable_projections = options.get("stable_projections", False)
         if self.stable_projections:
             from vllm.distributed import get_tp_group
@@ -448,10 +453,29 @@ class AscendModelRunner:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
+        restore = None
+        full_rows = len(input_ids)
         partition = getattr(metadata, "partition", None)
         if partition is not None:
             input_ids = partition.local(input_ids)
             position_ids = partition.local(position_ids)
+        elif (
+            getattr(metadata, "suffix_storage", None) is not None
+            and getattr(
+                getattr(self.vllm_config, "parallel_config", None),
+                "prefill_context_parallel_size",
+                1,
+            )
+            > 1
+            and self.partition_decode
+        ):
+            from vllm.distributed.parallel_state import get_pcp_group
+
+            from ..beam.partition import partition_decode
+
+            input_ids, position_ids, metadata, restore = partition_decode(
+                input_ids, position_ids, metadata, get_pcp_group()
+            )
         names = (
             self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_layer_configs()
         )
@@ -480,13 +504,20 @@ class AscendModelRunner:
                 slot_mapping=slot_mapping,
             ),
         ):
+            if len(input_ids) < full_rows and self.stable_projections:
+                from vllm.forward_context import get_forward_context
+
+                get_forward_context().additional_kwargs["ascend_unsharded_rows"] = full_rows
             hidden = self.get_model()(
                 input_ids=input_ids,
                 positions=position_ids,
                 intermediate_tensors=None,
                 inputs_embeds=None,
             )
-            return hidden
+            if getattr(getattr(metadata, "graph_prefill", None), "final_query", None) is not None:
+                hidden = hidden[:1]
+                partition.group.broadcast(hidden, src=0)
+            return restore(hidden) if restore is not None else hidden
 
     def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
@@ -587,6 +618,7 @@ class AscendModelRunner:
                 )
                 if (
                     isinstance(metadata, AscendAttentionMetadata)
+                    and self.partition_prefill
                     and getattr(
                         getattr(self.vllm_config, "parallel_config", None),
                         "prefill_context_parallel_size",
@@ -599,13 +631,19 @@ class AscendModelRunner:
                     if hidden is None or replay is None or replay[0] != "TND":
                         raise self._replay_error("PCP requires a matching TND Prefill graph bucket")
                     entry = self.graph_manager.prefill[("TND", replay[1], 0)]
+                    if entry.final_query is not None:
+                        if logits_indices != (len(input_ids) - 1,):
+                            raise self._replay_error(
+                                "Single-request PCP requires the last prompt row"
+                            )
+                        return self._project_logits(hidden, logits_projection)
                     partition = entry.partition
             if hidden is None:
                 if user_kv_prefill is not None:
                     raise self._replay_error("user_kv requires a live exact TND Prefill graph")
                 if require_full_decode:
                     raise self._replay_error("user_kv requires a live xllm Beam Decode FULL graph")
-                if isinstance(metadata, AscendAttentionMetadata):
+                if self.partition_prefill and isinstance(metadata, AscendAttentionMetadata):
                     partition = PrefillPartition.for_config(self.vllm_config, len(input_ids))
                     if partition is not None:
                         slots = metadata.slot_mapping

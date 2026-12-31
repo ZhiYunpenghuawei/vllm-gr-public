@@ -93,6 +93,19 @@ def test_paired_prefill_crosses_request_boundary_without_sharing_pages() -> None
     assert pages.tolist() == [[3], [3], [9]]
 
 
+@pytest.mark.parametrize("total", [1, 17, 32, 513, 10239, 10240])
+def test_final_query_preserves_real_causal_end_across_padding(total):
+    from vllm_ascend_native.graph.prefill import FinalQuery
+
+    tail = FinalQuery(torch.zeros(1, dtype=torch.long), torch.zeros(1, dtype=torch.long), 0)
+    last_ptr, offset_ptr = tail.last.data_ptr(), tail.offset.data_ptr()
+    for rows in (total, 10240, total):
+        tail.bind(rows, rows + 128)
+        assert tail.last.item() == rows - 1
+        assert tail.kv_length - tail.rows + tail.offset.item() == 128 + rows - 1
+        assert (tail.last.data_ptr(), tail.offset.data_ptr()) == (last_ptr, offset_ptr)
+
+
 def test_stable_projection_keeps_the_weight_layout_and_restores_leading_dims(monkeypatch):
     import sys
 
@@ -110,6 +123,65 @@ def test_stable_projection_keeps_the_weight_layout_and_restores_leading_dims(mon
     bias = torch.arange(8, dtype=x.dtype)
     assert torch.equal(StableLinear.project(x, weight, bias), x @ weight.T + bias)
     assert StableLinear.project(x[:0], weight).shape == (0, 2, 8)
+
+
+def test_overlap_capture_restores_instance_methods_on_error() -> None:
+    from vllm_ascend_native.attention.overlap import overlap_projections
+
+    original = Mock()
+    projection = SimpleNamespace(bias=None, quant_method=object())
+    a = SimpleNamespace(qkv_proj=projection, forward=original)
+    b = SimpleNamespace(qkv_proj=projection)
+    layers = [SimpleNamespace(self_attn=attn) for attn in (a, b)]
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    entry = SimpleNamespace(partition=object(), batch=2)
+    with pytest.raises(RuntimeError, match="capture"), overlap_projections(model, entry):
+        assert a.forward is not original and hasattr(b, "forward")
+        raise RuntimeError("capture")
+    assert a.forward is original and not hasattr(b, "forward")
+
+
+def test_prefill_keeps_one_projection_and_waits_after_query_norm(monkeypatch):
+    from vllm_ascend_native.attention import overlap
+
+    calls = []
+    x = torch.arange(16, dtype=torch.float32).view(2, 8)
+
+    def gather(out, local, *, group, async_op):
+        assert group == "pcp" and async_op
+        calls.append("launch")
+        out.copy_(local.repeat(2, 1, 1))
+        return SimpleNamespace(wait=lambda: calls.append("wait"))
+
+    def query_norm(q):
+        calls.append("query")
+        return q
+
+    def attention(q, k, v):
+        calls.append("attention")
+        assert torch.equal(k, x[:, 4:6].repeat(2, 1))
+        assert torch.equal(v, x[:, 6:].repeat(2, 1))
+        return q
+
+    monkeypatch.setattr(overlap.dist, "all_gather_into_tensor", gather)
+    partition = SimpleNamespace(total=4, group=SimpleNamespace(device_group="pcp"))
+    layer = SimpleNamespace(
+        q_size=4,
+        kv_size=2,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=2,
+        qkv_proj=Mock(return_value=(x, None)),
+        k_norm=lambda k: k,
+        q_norm=query_norm,
+        rotary_emb=lambda pos, q, k: (q, k),
+        attn=attention,
+        o_proj=lambda y: (y, None),
+    )
+    actual = overlap._forward(layer, partition, torch.arange(2), x)
+    layer.qkv_proj.assert_called_once_with(x)
+    assert calls == ["launch", "query", "wait", "attention"]
+    assert torch.equal(actual, x[:, :4])
 
 
 @pytest.mark.parametrize("size,enabled", [(2, True), (4, True), (4, False)])

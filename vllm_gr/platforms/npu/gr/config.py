@@ -45,6 +45,8 @@ def resolve_options(config, *, model=None):
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
     resolved = dict(options)
+    if gr.deployment.beam_parallel_size is not None:
+        resolved["beam_parallel_size"] = gr.deployment.beam_parallel_size
     if gr.deployment.npu_stable_projections:
         resolved["stable_projections"] = True
     if canonical or gr.beam_sid_stage_vocab:

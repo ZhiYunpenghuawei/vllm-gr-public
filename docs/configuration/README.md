@@ -276,7 +276,9 @@ and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
 Use the multiprocessing executor with unquantized Qwen3 weights, the original
 vocabulary layout and attention heads divisible by the tensor parallel (TP)
-size. Keep PP, engine DP and decode context parallelism at 1. Ascend User KV does not support multiple ranks.
+size. Keep PP, engine DP and decode context parallelism at 1. The Beam
+parallel group distributes parent beams, so it does not use vLLM's decode
+context parallelism. Ascend User KV does not support multiple ranks.
 
 Set native arguments at the top level and GR options under `gr` in the same
 YAML file for `GRLLM(config=...)` or `vllm serve --gr --config ...`. For example,
@@ -310,10 +312,15 @@ gr:
 | Ascend setting | Effect |
 |---|---|
 | `tensor_parallel_size` | Use 1, 2, 4 or 8 ranks. With TP enabled, select candidates from vocabulary shards and merge global Top-K before pruning across parents. |
-| `prefill_context_parallel_size` (PCP) | Use 1, 2 or 4 TP groups. The groups share long prompts and replicate Decode. Use TND Prefill buckets for PCP graphs. A missing bucket fails the request. Small inputs of at most 128 uncached rows can use replicated Prefill. |
+| `prefill_context_parallel_size` (PCP) | Use 1, 2 or 4 TP groups. The groups share long prompts and distribute Decode by default. Use TND Prefill buckets for PCP graphs. A missing bucket fails the request. Small inputs of at most 128 uncached rows can use replicated Prefill. |
+| `gr.beam_parallel_size` | Omit to follow PCP. Set 1 to replicate Decode, or set 2 or 4 with PCP at 1 for Decode-only sharding. When both sizes exceed 1 they must match and reuse the same groups. |
 | `gr.npu_stable_projections` | Use stable BF16 projections and fixed rank order for sums with more than two TP ranks. Enable on both sides when comparing the same TP size and expert layout. |
 
-Allocate `TP * PCP` devices, at most eight. Each group keeps the full prompt KV cache.
+Allocate `TP * max(PCP, beam_parallel_size)` devices, at most eight. With
+Decode-only sharding the native context group also supplies the worker pool,
+so the resolved native size reflects that pool. The groups each keep a full
+prompt KV cache. Short prompts and wide beams can benefit from splitting
+Decode without exchanging KV at every Prefill layer.
 
 Ascend TP workers default to `HCCL_DETERMINISTIC=true` unless set by the
 caller. Changing the TP size or expert layout can change BF16 rounding and
@@ -322,6 +329,7 @@ your workload before switching. For independent requests see
 [HTTP replicas](../serving/README.md#independent-http-replicas).
 
 CUDA supports eager PCP2 on Qwen3 Dense.
+Explicit Beam group sizing is specific to Ascend.
 
 ### Beam graph execution
 

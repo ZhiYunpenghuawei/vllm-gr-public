@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from vllm import envs
-from vllm.v1.executor.multiproc_executor import FutureWrapper
+from vllm.v1.executor.multiproc_executor import FutureWrapper, MultiprocExecutor
 
 from vllm_gr.v1.engine.beam_executor import BeamMultiprocExecutor
 
@@ -61,3 +62,28 @@ def test_beam_propagates_worker_failure(monkeypatch: pytest.MonkeyPatch) -> None
 
     with pytest.raises(RuntimeError, match="rank 0 failed"):
         executor.sample_tokens(None)
+
+
+@pytest.mark.parametrize("inline", [True, False])  # type: ignore[misc]
+def test_beam_reply_transport_does_not_change_engine_scheduling(
+    monkeypatch: pytest.MonkeyPatch, inline: bool
+) -> None:
+    executor = _Executor()
+    scheduler = SimpleNamespace(async_scheduling=True)
+    engine = SimpleNamespace(scheduler_config=scheduler)
+    monkeypatch.setattr(executor, "vllm_config", engine, raising=False)
+    monkeypatch.setattr(executor, "scheduler_config", scheduler, raising=False)
+    platform = SimpleNamespace(inline_beam_mp_replies=inline)
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kw: platform)
+
+    def launch(instance):
+        assert instance.scheduler_config is scheduler and scheduler.async_scheduling
+        assert instance.vllm_config.scheduler_config.async_scheduling is not inline
+        assert (instance.vllm_config is engine) is not inline
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(MultiprocExecutor, "_init_executor", launch)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        executor._init_executor()
+    assert executor.vllm_config is engine and engine.scheduler_config is scheduler
+    assert scheduler.async_scheduling

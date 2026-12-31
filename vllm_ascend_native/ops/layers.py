@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 from vllm import ir
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 
@@ -49,7 +50,25 @@ def ascend_fused_add_rms_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import torch_npu
 
+    # A2 selects a different BF16 reduction for short 2048-wide inputs.
+    # Match the unsharded launch up to the same 64-row tile as the final
+    # Prefill query. The extra rows must not enter attention or the MLP.
+    rows = x.shape[0]
+    if (
+        x.ndim == 2
+        and x.shape[1] == 2048
+        and x.dtype == torch.bfloat16
+        and rows < 64
+        and is_forward_context_available()
+    ):
+        full_rows = get_forward_context().additional_kwargs.get("ascend_unsharded_rows", rows)
+        padding = min(full_rows, 64) - rows
+        if padding > 0:
+            x = torch.nn.functional.pad(x, (0, 0, 0, padding))
+            x_residual = torch.nn.functional.pad(x_residual, (0, 0, 0, padding))
     result, _, residual = torch_npu.npu_add_rms_norm(x, x_residual, weight, epsilon)
+    if x.shape[0] != rows:
+        return result[:rows], residual[:rows]
     return result, residual
 
 

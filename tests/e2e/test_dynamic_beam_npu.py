@@ -394,6 +394,8 @@ def test_onerec_tp2_beam_replay_and_fallback(tmp_path: Path) -> None:
     [
         pytest.param(False, 2, None, id="eager"),
         pytest.param(True, 2, None, id="full"),
+        pytest.param(True, 2, 1, id="prefill-only"),
+        pytest.param(True, 1, 2, id="decode-only"),
     ],
 )
 def test_onerec_pcp2_prefix_and_decode(
@@ -426,6 +428,8 @@ def test_onerec_pcp2_prefix_and_decode(
     )
     args["gr"]["beam_batch_sizes"] = [1, 2]
     args["gr"].update(prefill_graph_enabled=graph, prefill_token_buckets=[127, 512])
+    if bp is not None:
+        args["gr"]["beam_parallel_size"] = bp
     with GRLLM(
         **args,
         prefill_context_parallel_size=pcp,
