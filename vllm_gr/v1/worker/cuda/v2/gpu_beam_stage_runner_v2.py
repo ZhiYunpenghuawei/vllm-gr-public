@@ -286,6 +286,9 @@ class CudaStageHooksV2(CudaStageHooks):
         # force a device->host sync right after the Prefill forward — the
         # sampler's own indexing is the authoritative contract and needs none.
         batch = state.input_batch
+        hidden = state.hidden_states
+        if (pcp := getattr(worker, "pcp_manager", None)) is not None:
+            hidden, _, batch = pcp.restore_for_sampling(hidden, None)
         stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
         if not stages or len(stages) != 1:
             raise ValueError("GR Prefill requires one logical batch's metadata")
@@ -311,7 +314,7 @@ class CudaStageHooksV2(CudaStageHooks):
             )
             indices = indices[order]
         # Restore only the sampled rows. Native request/KV order remains intact.
-        sample_hidden = state.hidden_states[indices]
+        sample_hidden = hidden[indices]
         shard = getattr(worker, "_gr_vocab_shard", None)
         if shard is not None:
             logits = shard.project(sample_hidden)

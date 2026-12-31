@@ -12,7 +12,8 @@ ROCm reuses the CUDA-placement Worker and ModelRunner V2 path, with a ROCm
 FlashAttention backend. The ROCm installation guide records the hardware that
 has been validated and the features that remain unvalidated.
 The [native Ascend backend](../getting_started/installation/npu.md) supports
-single-rank Beam requests. Ordinary generation is unsupported.
+single-rank and [single-node multi-rank Beam requests](../configuration/README.md#single-node-beam-parallelism).
+Ordinary generation is unsupported.
 
 ## Support matrix
 

@@ -94,8 +94,10 @@ class GPUDynamicBeam:
         candidates = ConstraintOutput(tokens, local_scores, mask & finite)
         if view.kind == "prefill":
             self.state.initialize(candidates, view.output_width)
-            if self.owner.shard is not None:
-                self.owner.shard.synchronize(self.state.sequence, self.state.scores, errors)
+            if self.owner.selection_group is not None:
+                self.owner.selection_group.synchronize(
+                    self.state.sequence, self.state.scores, errors
+                )
         else:
             self.state.select(
                 candidates,
@@ -103,7 +105,7 @@ class GPUDynamicBeam:
                 view.output_width,
                 view.stage_index,
                 is_last=last,
-                shard=self.owner.shard,
+                shard=self.owner.selection_group,
             )
         # Publish into the existing capacity-sized control state. Input binding
         # reads only the live-width slice; addresses used by controls stay fixed.

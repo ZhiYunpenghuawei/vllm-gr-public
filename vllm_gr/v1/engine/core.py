@@ -135,9 +135,9 @@ class GREngineCore(EngineCore):
 
             validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
         select_gr_scheduler(vllm_config)
-        if (
-            gr.beam_max_width is not None
-            and getattr(vllm_config.parallel_config, "tensor_parallel_size", 1) > 1
+        if gr.beam_max_width is not None and (
+            getattr(vllm_config.parallel_config, "tensor_parallel_size", 1) > 1
+            or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) > 1
         ):
             from vllm_gr.v1.engine.beam_executor import BeamMultiprocExecutor
 

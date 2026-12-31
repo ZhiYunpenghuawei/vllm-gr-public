@@ -53,32 +53,44 @@ def validate_gr_execution_runtime(config: Any) -> None:
         raise ValueError("beam_search does not support partial Prefill scheduling")
     parallel = getattr(config, "parallel_config", None)
     tp = getattr(parallel, "tensor_parallel_size", 1)
-    if tp != 1:
+    pcp = getattr(parallel, "prefill_context_parallel_size", 1)
+    ep = getattr(parallel, "enable_expert_parallel", False)
+    model = getattr(config, "model_config", None)
+    model_type = getattr(getattr(model, "hf_config", None), "model_type", None)
+    if tp != 1 or pcp != 1 or ep:
         device = getattr(getattr(config, "device_config", None), "device_type", None)
         if (
-            tp not in (2, 4, 8)
+            tp not in (1, 2, 4, 8)
+            or pcp not in ((1, 2, 4) if device == "npu" else (1, 2))
+            or tp * pcp > 8
             or device not in ("cuda", "npu")
             or getattr(parallel, "distributed_executor_backend", None) != "mp"
             or getattr(parallel, "nnodes", 1) != 1
-            or getattr(parallel, "world_size", tp) != tp
-            or getattr(parallel, "enable_expert_parallel", False)
+            or getattr(parallel, "world_size", tp * pcp) != tp * pcp
         ):
-            raise ValueError("Beam TP requires single-node CUDA or NPU, mp, TP=2/4/8 and no EP")
+            raise ValueError(
+                "Beam TP requires single-node CUDA or NPU, mp, TP=1/2/4/8 and PCP=1/2 (also 4 on NPU), up to 8 devices"
+            )
+        if pcp > 1 and model_type != "qwen3":
+            raise ValueError("Beam PCP requires dense Qwen3")
+        eager = getattr(model, "enforce_eager", False)
+        if pcp > 1 and device == "cuda" and not eager:
+            raise ValueError("CUDA Beam PCP requires eager execution")
+        if ep:
+            raise ValueError("Beam TP does not support expert parallelism")
     for name in (
         "pipeline_parallel_size",
         "data_parallel_size",
         "decode_context_parallel_size",
-        "prefill_context_parallel_size",
     ):
         if getattr(parallel, name, 1) != 1:
-            raise ValueError("Asynchronous scheduling requires PP/DP/DCP/PCP=1")
+            raise ValueError("Asynchronous scheduling requires PP/DP/DCP=1")
     validate_gr_core_backend(config)
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
     for name in ("speculative_config", "lora_config", "kv_transfer_config", "ec_transfer_config"):
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
-    model = getattr(config, "model_config", None)
     if any(
         getattr(model, name, False)
         for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")

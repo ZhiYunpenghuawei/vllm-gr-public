@@ -448,6 +448,10 @@ class AscendModelRunner:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
+        partition = getattr(metadata, "partition", None)
+        if partition is not None:
+            input_ids = partition.local(input_ids)
+            position_ids = partition.local(position_ids)
         names = (
             self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_layer_configs()
         )
@@ -476,12 +480,13 @@ class AscendModelRunner:
                 slot_mapping=slot_mapping,
             ),
         ):
-            return self.get_model()(
+            hidden = self.get_model()(
                 input_ids=input_ids,
                 positions=position_ids,
                 intermediate_tensors=None,
                 inputs_embeds=None,
             )
+            return hidden
 
     def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
@@ -562,6 +567,10 @@ class AscendModelRunner:
         if not all_rows and indices is None:
             indices = torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
+            from ..attention.context import PrefillPartition
+            from ..attention.metadata import AscendAttentionMetadata
+
+            partition = None
             hidden = None
             if (
                 not profiling
@@ -576,13 +585,40 @@ class AscendModelRunner:
                     user_kv_prefill=user_kv_prefill,
                     require_full_decode=require_full_decode,
                 )
+                if (
+                    isinstance(metadata, AscendAttentionMetadata)
+                    and getattr(
+                        getattr(self.vllm_config, "parallel_config", None),
+                        "prefill_context_parallel_size",
+                        1,
+                    )
+                    > 1
+                    and self.graph_manager.buckets
+                ):
+                    replay = self.graph_manager.last_prefill_replay
+                    if hidden is None or replay is None or replay[0] != "TND":
+                        raise self._replay_error("PCP requires a matching TND Prefill graph bucket")
+                    entry = self.graph_manager.prefill[("TND", replay[1], 0)]
+                    partition = entry.partition
             if hidden is None:
                 if user_kv_prefill is not None:
                     raise self._replay_error("user_kv requires a live exact TND Prefill graph")
                 if require_full_decode:
                     raise self._replay_error("user_kv requires a live xllm Beam Decode FULL graph")
+                if isinstance(metadata, AscendAttentionMetadata):
+                    partition = PrefillPartition.for_config(self.vllm_config, len(input_ids))
+                    if partition is not None:
+                        slots = metadata.slot_mapping
+                        if slots is not None:
+                            slots = partition.rank_major(slots)
+                        metadata = replace(metadata, partition=partition, slot_mapping=slots)
                 hidden = self._forward_hidden(input_ids, position_ids, metadata)
-            selected = hidden if indices is None else hidden.index_select(0, indices)
+            if partition is not None:
+                selected = partition.select(hidden, indices)
+                if indices is None:
+                    selected = selected[: len(input_ids)]
+            else:
+                selected = hidden if indices is None else hidden.index_select(0, indices)
             return self._project_logits(selected, logits_projection)
 
     def _project_logits(self, hidden: torch.Tensor, projection=None) -> torch.Tensor:

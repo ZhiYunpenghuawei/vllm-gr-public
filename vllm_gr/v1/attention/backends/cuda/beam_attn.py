@@ -75,6 +75,7 @@ def _dense_prefill_kwargs(
 
 
 class CudaBeamAttentionImpl(BeamAttentionImpl):
+    supports_pcp = True
     decode_mode = "cuda.cascade"
 
     @cached_property
@@ -198,6 +199,16 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
 
     def _cache_kv(self, layer, key, value, key_cache, value_cache, metadata):
         if self.kv_sharing_target_layer_name is None and key is not None and value is not None:
+            if getattr(self, "pcp_world_size", 1) > 1:
+                from vllm.distributed.parallel_state import get_pcp_group
+
+                # V2's slot mapping is rank-major and includes skipped (-1)
+                # slots for padding. All ranks must publish KV, even idle ones.
+                group = get_pcp_group()
+                if metadata.slot_mapping.numel() != key.shape[0] * group.world_size:
+                    raise ValueError("PCP requires one slot for each gathered KV row")
+                key = group.all_gather(key.contiguous(), dim=0)
+                value = group.all_gather(value.contiguous(), dim=0)
             self._ops.reshape_and_cache(
                 key,
                 value,
@@ -242,6 +253,9 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
     def _run_prefill_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, key, value
     ) -> None:
+        if getattr(self, "pcp_world_size", 1) > 1 and not attn_metadata.num_reqs:
+            output.zero_()
+            return
         self._ops.prefill_attention(
             output=output,
             query=query,
@@ -256,7 +270,11 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             vllm_flash_attn_version=self.prefill_flash_attn_version,
             s_aux=self.sinks,
             alibi_slopes=self.alibi_slopes,
-            **_dense_prefill_kwargs(self, key, value),
+            **(
+                {}
+                if getattr(self, "pcp_world_size", 1) > 1
+                else _dense_prefill_kwargs(self, key, value)
+            ),
         )
 
 

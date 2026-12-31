@@ -528,7 +528,11 @@ class GPUBeamStageRunner:
         ):
             raise RuntimeError("Beam context already has an execution owner")
         self.worker, self.beam, self.bindings, self.backend = worker, beam, bindings, backend
+        from vllm_gr.v1.beam.parallel import BeamContextGroup
+
         self.shard = getattr(worker, "_gr_vocab_shard", None)
+        self.pcp_group = BeamContextGroup.for_runner(worker, self.shard)
+        self.selection_group = self.pcp_group or self.shard
         self.binding = bindings[0]
         self.batch_view = beam.layout
         # Device indexing is part of Decode binding and must not upload a CPU
@@ -1073,7 +1077,11 @@ class GPUBeamStageRunner:
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
                 shard = self.shard
-                if shard is not None:
+                pcp = self.pcp_group
+                if pcp is not None and not pcp.primary:
+                    # Only the first TP group selects candidates. Receive them below.
+                    self._head_buffers.release_slice()
+                elif shard is not None:
                     from vllm_gr.v1.beam.distributed_topk import distributed_topk
 
                     logits = model_output[:rows]
@@ -1189,6 +1197,10 @@ class GPUBeamStageRunner:
                             unit_temperature=self._unit_temperature,
                             allow_scaled_flash=self._flash_temperature_ok,
                         )
+                if pcp is not None:
+                    from vllm_gr.v1.beam.parallel import broadcast_rows
+
+                    broadcast_rows(pcp.group, *candidates, self.counts[:rows])
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
                     self.dynamic.advance(layout, candidates, m.is_last_stage)
@@ -1444,7 +1456,10 @@ def get_stage_runner(
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or getattr(parallel, "decode_context_parallel_size", 1) != 1
-        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or (
+            getattr(parallel, "prefill_context_parallel_size", 1) > 1
+            and getattr(worker, "pcp_manager", None) is None
+        )
         or worker.speculative_config is not None
         or worker.model_config.dtype not in (torch.float16, torch.bfloat16)
         or cfg.beam_max_width != m.beam_params.beam_width

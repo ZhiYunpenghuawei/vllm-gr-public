@@ -19,6 +19,32 @@ class _OtherHooks(CudaStageHooksV2):  # type: ignore[misc]
     """A distinct hooks type, used to exercise the exact-type binding rule."""
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_pcp_prefill_samples_global_last_rows_and_updates_global_progress() -> None:
+    import torch
+
+    batch = SimpleNamespace(req_ids=["a", "b"], logits_indices=[1, 4], cu_num_logits_np=[0, 1, 2])
+    local = torch.tensor([[0], [4], [99]])
+    restore = Mock(return_value=(torch.arange(5).view(-1, 1), None, batch))
+    worker = SimpleNamespace(
+        execute_model_state=SimpleNamespace(input_batch=None, hidden_states=local),
+        pcp_manager=SimpleNamespace(restore_for_sampling=restore),
+        _gr_vocab_shard=SimpleNamespace(project=lambda rows: rows),
+        postprocess_num_computed_tokens=Mock(),
+    )
+    hooks = object.__new__(CudaStageHooksV2)
+    hooks.worker = worker
+    frame = _scheduled_frame(
+        **{GR_STAGE_OUTPUT_ATTR: {"a": SimpleNamespace(request_ids=batch.req_ids)}}
+    )
+    logits = hooks.prefill_logits(Mock(return_value=None), frame)
+    assert logits.tolist() == [[1], [4]]
+    restore.assert_called_once_with(local, None)
+    worker.postprocess_num_computed_tokens.assert_called_once_with(batch)
+    assert worker.execute_model_state is None
+
+
 def _unexpected_native(*args: object, **kwargs: object) -> None:
     raise AssertionError("GR control frame dispatched to native execution")
 

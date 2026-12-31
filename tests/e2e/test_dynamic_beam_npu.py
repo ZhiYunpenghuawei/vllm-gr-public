@@ -85,8 +85,11 @@ class DynamicBeamTestWorkerExtension:
             raise RuntimeError("injected TP worker RPC failure")
 
     def dynamic_beam_trace_start(self) -> None:
+        execution = self.model_runner.beam_execution
         self._dynamic_beam_trace = NPUV2BeamTrace(
-            self.model_runner, capture_scores=self.model_runner.beam_execution.shard is not None
+            self.model_runner,
+            capture_scores=execution.shard is not None or execution.pcp_group is not None,
+            capture_prefill_inputs=execution.pcp_group is not None,
         )
 
     def dynamic_beam_trace_stop(self) -> list[dict[str, Any]]:
@@ -111,6 +114,9 @@ def _run_case(
     graph: bool,
     full_stages: tuple[int, ...] | None = None,
     fallback_count: int | None = None,
+    cached_tokens: tuple[int, ...] = (),
+    keep_cache: bool = False,
+    histories: list[dict[str, Any]] | None = None,
 ) -> list[Any]:
     from vllm.inputs import tokens_input
 
@@ -148,7 +154,7 @@ def _run_case(
     assert [event["output_width"] for event in events] == list(widths), events
     assert [event["candidate_top_k"] for event in events] == list(widths), events
     assert [event["rows"] for event in events] == [
-        sum(len(prompt) + 1 for prompt in prompts),
+        sum(len(prompt) + 1 for prompt in prompts) - sum(cached_tokens),
         len(prompts) * widths[0],
         len(prompts) * widths[1],
     ], events
@@ -181,8 +187,33 @@ def _run_case(
             suffixes.append(tuple(suffix))
         assert len(set(suffixes)) == returned
         assert scores == sorted(scores, reverse=True)
+    if histories is not None:
+        import hashlib
+
+        starts = cached_tokens or (0,) * len(prompts)
+        expected_positions: list[int] = []
+        expected_ids: list[int] = []
+        for prompt, start in zip(prompts, starts, strict=True):
+            expected_positions.extend(range(start, len(prompt) + 1))
+            expected_ids.extend([*prompt, begin][start:])
+        assert events[0]["positions"] == expected_positions
+        assert events[0]["input_ids"] == expected_ids
+        histories.append(
+            {
+                "prompt_sha256": [hashlib.sha256(str(p).encode()).hexdigest() for p in prompts],
+                "stages": [
+                    events[1]["previous_beams"],
+                    events[2]["previous_beams"],
+                    [
+                        [[*seq.tokens[-4:-1], float(seq.cum_logprob)] for seq in out.sequences]
+                        for out in outputs
+                    ],
+                ],
+            }
+        )
     assert not llm.llm_engine.has_unfinished_requests()
-    assert llm.reset_prefix_cache(), "dynamic Beam did not release request resources"
+    if not keep_cache:
+        assert llm.reset_prefix_cache(), "dynamic Beam did not release request resources"
     print(
         f"Dynamic Beam: graph={graph}, schedule={schedule}, result={returned}, trace={events}",
         flush=True,
@@ -352,6 +383,84 @@ def test_onerec_tp2_beam_replay_and_fallback(tmp_path: Path) -> None:
         repeated = _run_case(llm, tokenizer, prompts, legal, None, None, graph=True)
         _assert_batch_equal(fixed, repeated, "TP2 after dynamic fallback")
         assert llm.collective_rpc("check_tp_cleanup") == [None, None]
+
+
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(480)
+@pytest.mark.parametrize(
+    ("graph", "pcp", "bp"),
+    [
+        pytest.param(False, 2, None, id="eager"),
+        pytest.param(True, 2, None, id="full"),
+    ],
+)
+def test_onerec_pcp2_prefix_and_decode(
+    tmp_path: Path, graph: bool, pcp: int, bp: int | None
+) -> None:
+    import torch
+
+    from tests.e2e.compare_onerec_scores_npu import compare_cases
+    from tests.helpers.gr_config import npu_dynamic_engine_args
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two Ascend devices")
+    model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
+    artifact = tmp_path / "pcp2.safetensors"
+    tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
+        model, artifact, beam_width=_WIDTH
+    )
+    # 257 + 254 rows, then 1 + 126 after three cached pages. The 512
+    # bucket exercises a paired partition and a padded row across requests.
+    prompts = [_prompt_tokens(tokenizer, 256), _prompt_tokens(tokenizer, 253)]
+    args = npu_dynamic_engine_args(
+        model,
+        artifact,
+        digest,
+        tokenizer_digest,
+        beam_width=_WIDTH,
+        graph=graph,
+        explicit_widths=False,
+    )
+    args["gr"]["beam_batch_sizes"] = [1, 2]
+    args["gr"].update(prefill_graph_enabled=graph, prefill_token_buckets=[127, 512])
+    with GRLLM(
+        **args,
+        prefill_context_parallel_size=pcp,
+        compilation_config={"mode": "NONE", "cudagraph_mode": "NONE"},
+    ) as llm:
+        histories: list[dict[str, Any]] = []
+        before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
+        for cached in ((), (256, 128), (), (256, 128)):
+            _run_case(
+                llm,
+                tokenizer,
+                prompts,
+                legal,
+                None,
+                None,
+                graph=graph,
+                keep_cache=not cached,
+                cached_tokens=cached,
+                histories=histories,
+            )
+        if graph:
+            after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
+            assert len(after) == 2
+            for start, end in zip(before, after, strict=True):
+                assert end["replays"]["TND"] - start["replays"]["TND"] == 4
+                assert end["full_dispatches"] - start["full_dispatches"] == 8
+        cold, hit, cold_repeat, hit_repeat = histories
+        # Check every parent and require exact per-stage repeatability at
+        # each shape. Native APC changes QKV rounding across query sizes.
+        assert cold == cold_repeat
+        assert hit == hit_repeat
+        for row in compare_cases(cold, hit, width=_WIDTH):
+            print(row, flush=True)
+            assert row["stages"]["SC"]["overlap"] == _WIDTH, row
+            assert row["stages"]["SC"]["top1"], row
 
 
 if __name__ == "__main__":

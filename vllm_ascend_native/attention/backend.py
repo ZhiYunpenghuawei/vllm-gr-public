@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import torch
@@ -52,6 +53,7 @@ class AscendAttentionBackend(AttentionBackend):
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     decode_mode = "xllm"
+    supports_pcp = True
 
     def __init__(
         self,
@@ -125,11 +127,20 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         import torch_npu
 
         metadata = attn_metadata
+        partition = metadata.partition
+        if partition is not None and key.shape[0] != partition.total:
+            # Each layer writes all real prompt positions into the same logical
+            # cache slots. Decode and prefix hits keep the ordinary page layout.
+            packed = torch.stack((key, value), dim=1)
+            key, value = partition.gather(
+                packed, rank_major=metadata.block_table is not None
+            ).unbind(1)
         block_table = metadata.block_table
         if block_table is not None:
             if metadata.slot_mapping is None:
                 raise ValueError("Paged Ascend attention requires a slot mapping")
             key_cache, value_cache = kv_cache.unbind(0)
+            block_size = key_cache.shape[1]
             owner = getattr(metadata.graph_prefill, "zero_cache", None)
             if owner is not None:
                 from ..ops.triton.zero_page import write_live_rows
@@ -151,11 +162,13 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                     slot_mapping=metadata.slot_mapping.contiguous(),
                     cache_mode="Norm",
                 )
-            block_size = key_cache.shape[1]
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
 
         entry = metadata.graph_prefill
+        if not query.shape[0]:
+            # Non-owner ranks still populate the last layer's full prefix KV.
+            return output
         # Per-request BNSD and batched TND round differently in FP16. Use
         # the replay layout for paged eager Prefill as well.
         if entry is not None or (
@@ -173,17 +186,26 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 }
                 graph_output = output.view(*shape, self.num_heads, output.shape[-1])
             else:
+                query_ends = list(metadata.query_start_loc[1:])
+                lengths = list(metadata.seq_lens)
+                if partition is not None and entry is None:
+                    query_ends, lengths, block_table = partition.query_layout(
+                        metadata.query_start_loc, metadata.seq_lens, block_table
+                    )
+                if partition is not None and query_ends[-1] < query.shape[0]:
+                    output[query_ends[-1] :].zero_()
+                    query = query[: query_ends[-1]]
                 kwargs = {
                     "query": query.contiguous(),
                     "key": flat_key,
                     "value": flat_value,
                     "input_layout": "TND",
-                    "block_table": metadata.block_table,
+                    "block_table": block_table,
                     "block_size": block_size,
-                    "actual_seq_qlen": list(metadata.query_start_loc[1:]),
-                    "actual_seq_kvlen": list(metadata.seq_lens),
+                    "actual_seq_qlen": query_ends,
+                    "actual_seq_kvlen": lengths,
                 }
-                graph_output = output
+                graph_output = output[: query.shape[0]]
             kwargs.update(
                 atten_mask=metadata.causal_mask,
                 num_query_heads=self.num_heads,
@@ -193,14 +215,23 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             )
             if entry is None:
                 result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
-                output.copy_(result)
+                graph_output.copy_(result)
             else:
                 entry.fia(kwargs, graph_output)
             return output
 
         mask = metadata.causal_mask
-        for i, seq_len in enumerate(metadata.seq_lens):
-            start, end = metadata.query_start_loc[i : i + 2]
+        segments: Iterator[tuple[int, int, int, int, int]]
+        if partition is None:
+            starts = metadata.query_start_loc
+            segments = (
+                (i, starts[i], starts[i + 1], starts[i], length)
+                for i, length in enumerate(metadata.seq_lens)
+            )
+        else:
+            output.zero_()
+            segments = partition.segments(metadata.query_start_loc, metadata.seq_lens)
+        for i, start, end, kv_start, seq_len in segments:
             q_len = end - start
             q = query[start:end].transpose(0, 1).unsqueeze(0).contiguous()
             kwargs = {
@@ -222,10 +253,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 kwargs["block_size"] = block_size
                 k, v = flat_key, flat_value
             else:
-                if seq_len != q_len:
+                if partition is None and seq_len != q_len:
                     raise ValueError("Unpaged Ascend attention requires equal query and KV lengths")
-                k = key[start:end].transpose(0, 1).unsqueeze(0).contiguous()
-                v = value[start:end].transpose(0, 1).unsqueeze(0).contiguous()
+                k = key[kv_start : kv_start + seq_len].transpose(0, 1).unsqueeze(0).contiguous()
+                v = value[kv_start : kv_start + seq_len].transpose(0, 1).unsqueeze(0).contiguous()
             # BNSD paged FIA supports both FP16 and BF16 on A2. Right-down
             # causal masking aligns an uncached suffix with its cached prefix.
             result, _ = torch_npu.npu_fused_infer_attention_score(q, k, v, **kwargs)

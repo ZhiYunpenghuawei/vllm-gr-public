@@ -21,17 +21,21 @@ WORKER_CLS = "vllm_ascend_native.worker.worker.AscendWorker"
 
 
 def validate_parallel_config(config: ParallelConfig) -> None:
+    tp = config.tensor_parallel_size
+    pcp = config.prefill_context_parallel_size
+    size = tp * pcp
     if (
-        config.tensor_parallel_size not in (1, 2, 4, 8)
+        tp not in (1, 2, 4, 8)
+        or pcp not in (1, 2, 4)
+        or size > 8
         or getattr(config, "nnodes", 1) != 1
-        or getattr(config, "world_size", config.tensor_parallel_size) != config.tensor_parallel_size
+        or getattr(config, "world_size", size) != size
         or config.pipeline_parallel_size != 1
         or config.data_parallel_size != 1
-        or config.prefill_context_parallel_size != 1
         or config.decode_context_parallel_size != 1
         or config.enable_expert_parallel
     ):
-        raise ValueError("Ascend requires single-node TP=1/2/4/8, PP/DP/PCP/DCP=1 and no EP")
+        raise ValueError("Ascend requires single-node TP=1/2/4/8, PCP=1/2/4, PP/DP/DCP=1 and no EP")
 
 
 class AscendPlatform(Platform):

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from ..graph.prefill import PrefillGraph
+    from .context import PrefillPartition
 
 
 @dataclass
@@ -30,6 +31,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     causal_mask: torch.Tensor | None = None
     graph_prefill: PrefillGraph | None = None
     fresh_disjoint: bool = False
+    partition: PrefillPartition | None = None
 
 
 @dataclass

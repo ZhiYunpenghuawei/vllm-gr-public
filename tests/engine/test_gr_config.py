@@ -1014,8 +1014,28 @@ def test_beam_tp_requires_one_local_group(device: str) -> None:
         ("pipeline_parallel_size", 2),
     ):
         config.parallel_config = SimpleNamespace(**(vars(parallel) | {key: value}))
-        with pytest.raises(ValueError, match="Beam TP|PP/DP/DCP/PCP"):
+        with pytest.raises(ValueError, match="Beam TP|PP/DP/DCP"):
             validate_gr_execution_runtime(config)
+
+
+def test_beam_context_groups() -> None:
+    from vllm_gr.config.execution import validate_gr_execution_runtime
+
+    parallel = SimpleNamespace(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        world_size=4,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=False,
+    )
+    model = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3"), enforce_eager=True)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        model_config=model,
+        device_config=SimpleNamespace(device_type="npu"),
+        parallel_config=parallel,
+    )
+    validate_gr_execution_runtime(config)
 
 
 def test_gr_runtime_rejects_multimodal_models() -> None:

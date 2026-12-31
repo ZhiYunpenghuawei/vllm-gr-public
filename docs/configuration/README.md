@@ -272,21 +272,56 @@ in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
 The native Ray actor bypasses GR worker readiness checks, engine controls
 and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
-For single-node Beam tensor parallelism, set the native
-`tensor_parallel_size` in `GRLLM` or pass `--tensor-parallel-size` to
-`vllm serve --gr`. The default is 1. The experimental multi-device path
-accepts 2, 4 or 8 CUDA or Ascend devices with the multiprocessing executor
-and a dense, unquantized Qwen3 model. Use the same number of visible devices
-as ranks and start with `enforce_eager=True`. The head must use vLLM's
-original vocabulary layout. Attention head counts must support the requested
-partition. PP, engine DP, PCP and DCP stay at 1. EP and Ascend User KV
-are unavailable with Beam TP. Ascend TP workers default to
-`HCCL_DETERMINISTIC=true` unless the process already specifies a value.
-Different TP sizes can still change BF16 rounding and the order of close scores.
-On Ascend, set `gr.npu_stable_projections=true` for stable BF16 projections
-and fixed reduction order above two ranks.
-See [independent replicas](../serving/README.md#independent-http-replicas)
-for request routing.
+## Single-node Beam parallelism
+
+Use the multiprocessing executor with unquantized Qwen3 weights, the original
+vocabulary layout and attention heads divisible by the tensor parallel (TP)
+size. Keep PP, engine DP and decode context parallelism at 1. Ascend User KV does not support multiple ranks.
+
+Set native arguments at the top level and GR options under `gr` in the same
+YAML file for `GRLLM(config=...)` or `vllm serve --gr --config ...`. For example,
+the following settings use eight Ascend devices for one 10,240-token request.
+Provide the model separately and size the buckets to cover your actual inputs.
+
+```yaml
+tensor-parallel-size: 4
+prefill-context-parallel-size: 2
+dtype: bfloat16
+max-model-len: 10368
+max-num-batched-tokens: 10368
+max-num-seqs: 1
+enable-chunked-prefill: false
+async-scheduling: true
+gr:
+  beam_width: [512, 512, 512]
+  candidate_width: [512, 512, 512]
+  max_decode_steps: 3
+  constraint_mode: none
+  sid_stage_vocab: false
+  prefill_graph_enabled: true
+  prefill_token_buckets: [10240]
+  beam_graph_enabled: true
+  decode_graph_batch_size: 1
+  decode_graph_widths: [512]
+  beam_batch_sizes: [1]
+  npu_stable_projections: true
+```
+
+| Ascend setting | Effect |
+|---|---|
+| `tensor_parallel_size` | Use 1, 2, 4 or 8 ranks. With TP enabled, select candidates from vocabulary shards and merge global Top-K before pruning across parents. |
+| `prefill_context_parallel_size` (PCP) | Use 1, 2 or 4 TP groups. The groups share long prompts and replicate Decode. Use TND Prefill buckets for PCP graphs. A missing bucket fails the request. Small inputs of at most 128 uncached rows can use replicated Prefill. |
+| `gr.npu_stable_projections` | Use stable BF16 projections and fixed rank order for sums with more than two TP ranks. Enable on both sides when comparing the same TP size and expert layout. |
+
+Allocate `TP * PCP` devices, at most eight. Each group keeps the full prompt KV cache.
+
+Ascend TP workers default to `HCCL_DETERMINISTIC=true` unless set by the
+caller. Changing the TP size or expert layout can change BF16 rounding and
+reorder close candidates even in stable mode. Check ordered predictions for
+your workload before switching. For independent requests see
+[HTTP replicas](../serving/README.md#independent-http-replicas).
+
+CUDA supports eager PCP2 on Qwen3 Dense.
 
 ### Beam graph execution
 
@@ -358,9 +393,9 @@ For Python integration, use the [configuration example](#python) and
 and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
-FP16 or BF16 with asynchronous scheduling and PP/DP/DCP/PCP all equal to
-one. TP defaults to 1. Dense Qwen3 also supports experimental single-node
-TP2, TP4 and TP8 with the multiprocessing executor. MoE requires TP1.
+FP16 or BF16 with asynchronous scheduling and PP/DP/DCP all equal to
+one. TP defaults to 1. See [single-node Beam parallelism](#single-node-beam-parallelism)
+for Qwen3 Dense placement and graph support.
 The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
 adds the resolved device memory target, Beam workspace capacity, reserved

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from vllm_ascend_native.attention.metadata import BeamDecodeMetadata
+from vllm_ascend_native.beam.partition import share_decision
 from vllm_ascend_native.beam.state import PackedSuffixKV, advance_beams
 from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
 from vllm_ascend_native.ops.xllm.beam import (
@@ -42,7 +43,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.distributed_topk import distributed_topk
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
-from vllm_gr.v1.beam.parallel import BeamVocabShard
+from vllm_gr.v1.beam.parallel import BeamContextGroup, BeamVocabShard
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
@@ -170,6 +171,12 @@ class AscendBeamExecution:
             )
         self.runner = runner
         self.shard = BeamVocabShard.for_runner(runner)
+        self.pcp_group = BeamContextGroup.for_runner(runner, self.shard)
+        # Beam MP supports one pipeline stage. Its output rank is TP0 of
+        # PCP0. All workers still acknowledge every RPC and propagate errors.
+        self._output_rank = (self.pcp_group is None or self.pcp_group.primary) and (
+            self.shard is None or self.shard.group.rank_in_group == 0
+        )
         self.output_handler = output_handler
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -522,6 +529,10 @@ class AscendBeamExecution:
         return distributed_topk(logits, ids, temperatures, top_k, group=self.shard.group)
 
     def _projection(self, stage_index):
+        if self.pcp_group is not None and not self.pcp_group.primary:
+            # Only the primary TP group consumes logits. The remaining
+            # workers need the device and row count to receive its candidates.
+            return lambda hidden: hidden[:, :0]
         if not self.stage_lm_head:
             return None
         projection = (
@@ -635,7 +646,10 @@ class AscendBeamExecution:
             )
         temperatures = self._temperatures
         assert logits is not None and temperatures is not None
-        if self._active_backend is not None:
+        pcp = self.pcp_group
+        if pcp is not None and not pcp.primary:
+            candidates = None
+        elif self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
             )
@@ -681,7 +695,16 @@ class AscendBeamExecution:
                 workspace=self.runner.candidate_workspace,
             )
 
-        if use_xllm:
+        # After the final TP candidate collectives there is no next parent
+        # reorder. Peers can retire while the output rank selects and copies
+        # the winners. The executor still drains all replies, including errors.
+        if metadata.is_last_stage and not self._output_rank:
+            self._release()
+            return None
+
+        if candidates is None:
+            decision = None
+        elif use_xllm:
             assert self.beams is not None
             decision = select_xllm_beams(
                 self.beams,
@@ -703,7 +726,19 @@ class AscendBeamExecution:
                 workspace=self.runner.beam_workspace,
             )
             decision = BeamDecision(state, parents)
-        if self.shard is not None:
+        if pcp is not None and not metadata.is_last_stage:
+            decision = share_decision(
+                pcp,
+                decision,
+                batch=view.batch_size,
+                width=view.output_width,
+                steps=metadata.stage_index + 1,
+                parents=metadata.output_options.include_parent_beam_indices,
+                grouped=use_xllm and not metadata.is_last_stage,
+                device=logits.device,
+            )
+        assert decision is not None
+        if pcp is None and self.shard is not None and not metadata.is_last_stage:
             state = decision.state
             self.shard.synchronize(
                 state.sequences,
@@ -717,7 +752,13 @@ class AscendBeamExecution:
         self.previous = metadata
         output = self.output_handler.logical_output(view.request_ids)
         if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
+            terminal = self._terminal(metadata, view, output)
+            # An MP worker cannot accept the next Beam session until the
+            # terminal copy releases this one's buffers. Drain that event
+            # here, before the RPC reader starts polling the next dispatch.
+            if pcp is not None or self.shard is not None:
+                return terminal.get_output()
+            return terminal
         if metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)

@@ -411,7 +411,7 @@ def test_native_runner_config_cannot_select_v1(
         ("tensor_parallel_size", 3),
         ("pipeline_parallel_size", 2),
         ("data_parallel_size", 2),
-        ("prefill_context_parallel_size", 2),
+        ("prefill_context_parallel_size", 3),
         ("decode_context_parallel_size", 2),
         ("enable_expert_parallel", True),
     ],
@@ -500,18 +500,19 @@ def test_worker_startup_transport_and_readiness_rpc(
         worker.get_gr_worker_readiness()
 
 
-@pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1)])  # type: ignore[misc]
+@pytest.mark.parametrize("tp,pcp,rank", [(1, 1, 0), (2, 1, 1), (2, 2, 3)])  # type: ignore[misc]
 def test_worker_lifecycle_and_model_loading(
-    native: SimpleNamespace, tp: int, rank: int, monkeypatch: pytest.MonkeyPatch
+    native: SimpleNamespace, tp: int, pcp: int, rank: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("HCCL_DETERMINISTIC", raising=False)
     native.config.parallel_config.tensor_parallel_size = tp
+    native.config.parallel_config.prefill_context_parallel_size = pcp
     worker = native.worker(native.config, rank, rank, "tcp://127.0.0.1:10001", rank == 0)
     worker.init_device()
     try:
         assert os.environ.get("HCCL_DETERMINISTIC") == ("true" if tp > 1 else None)
         native.distributed.init_distributed_environment.assert_called_once_with(
-            world_size=tp,
+            world_size=tp * pcp,
             rank=rank,
             distributed_init_method="tcp://127.0.0.1:10001",
             local_rank=rank,
@@ -520,7 +521,7 @@ def test_worker_lifecycle_and_model_loading(
         native.distributed.ensure_model_parallel_initialized.assert_called_once_with(
             tp,
             1,
-            1,
+            pcp,
             1,
             backend="hccl",
         )

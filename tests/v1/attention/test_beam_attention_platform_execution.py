@@ -51,6 +51,38 @@ assert "vllm_ascend_native.ops.xllm.xattention" not in sys.modules
     )
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_pcp_cache_writes_use_gathered_rows_and_rank_major_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.distributed import parallel_state
+
+    group = SimpleNamespace(
+        world_size=2, all_gather=Mock(side_effect=lambda x, dim: torch.cat([x, x + 10], dim))
+    )
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: group)
+    write = Mock()
+    monkeypatch.setattr(beam_attn_gpu, "reshape_and_cache", write)
+    impl = object.__new__(CudaBeamAttentionImpl)
+    impl.kv_sharing_target_layer_name = None
+    impl.kv_cache_dtype = "auto"
+    impl.pcp_world_size = 2
+    slots = torch.tensor([11, 14, 12, -1])
+    key = torch.tensor([[1], [2]])
+    metadata = SimpleNamespace(slot_mapping=slots)
+    impl._cache_kv(None, key, -key, None, None, metadata)
+    keys, values, _, _, mapping, *_ = write.call_args.args
+    assert keys.flatten().tolist() == [1, 2, 11, 12]
+    assert values.flatten().tolist() == [-1, -2, 9, 8]
+    assert mapping is slots
+    metadata.slot_mapping = slots[:2]
+    with pytest.raises(ValueError, match="gathered KV"):
+        impl._cache_kv(None, key, -key, None, None, metadata)
+
+
 def test_forward_preserves_cache_and_attention_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

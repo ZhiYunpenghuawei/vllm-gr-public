@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from ..attention.context import PrefillPartition
 from ..attention.metadata import AscendMetadataBuilder
 from . import _cleanup_on_graph_error
 from .tensor_binding import graph_tensor_binding
@@ -66,6 +67,8 @@ class PrefillGraph:
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
     zero_cache: PagedKVCache | None = field(default=None, repr=False)
+    partition: PrefillPartition | None = None
+    query_table: torch.Tensor | None = None
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -75,6 +78,19 @@ class PrefillGraph:
             and self.output is not None
             and (self.layout != "BSND" or self.compact is not None)
         )
+
+    def local_layout(self, q_ends, kv_lens, table):
+        if self.partition is None:
+            return q_ends, kv_lens, table
+        if self.partition.paired:
+            self.slots.copy_(self.partition.rank_major(self.slots))
+        ends, visible, rows = self.partition.query_layout((0, *q_ends), kv_lens, table)
+        # Two disjoint intervals intersect at most batch + 1 request spans.
+        if self.query_table is None:
+            self.query_table = table.new_empty((self.block_table.shape[0] + 1, table.shape[1]))
+        bound = self.query_table[: len(ends)]
+        bound.copy_(rows)
+        return ends, visible, bound
 
     def fia(self, kwargs, output):
         """Bind FIA to a fixed workspace; record only host-varying TND tasks."""
@@ -234,14 +250,20 @@ class PrefillGraphMixin:
                 dummy_slots.extend(range(page * cache.block_size, page * cache.block_size + length))
                 page += pages
             entry.slots.copy_(torch.tensor(dummy_slots, dtype=torch.int32, device=self.device))
+        if layout == "TND":
+            entry.partition = PrefillPartition.for_config(
+                getattr(self.runner, "vllm_config", None), total
+            )
+        ends, visible, pages_table = entry.local_layout(starts[1:], lengths, table[:batch])
         metadata = AscendMetadataBuilder.build_native(
-            tuple(starts),
-            tuple(lengths),
-            table[:batch],
+            (0, *ends),
+            tuple(visible),
+            pages_table,
             entry.slots,
             self.runner._mask(),
             graph_prefill=entry,
         )
+        metadata.partition = entry.partition
         key = (
             ("repeat", total, repeat_full)
             if repeat_full
@@ -400,6 +422,7 @@ class PrefillGraphMixin:
                         device=self.device,
                     )
                 )
+            q_ends, kv_lens, table = entry.local_layout(q_ends, kv_lens, table)
             try:
                 entry.update(self.update_stream, q_ends, kv_lens, table)
             except BaseException as error:
@@ -411,7 +434,7 @@ class PrefillGraphMixin:
             if repeat:
                 self.replays["repeat"] = self.replays.get("repeat", 0) + 1
             self.last_prefill_replay = ("TND", bucket)
-            return entry.output[:total]
+            return entry.output if entry.partition is not None else entry.output[:total]
         if user_kv_prefill is None:
             entry = self.prefill.get(("BNSD", tuple(starts), tuple(metadata.seq_lens)))
             if (

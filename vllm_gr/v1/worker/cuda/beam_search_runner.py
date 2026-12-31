@@ -659,7 +659,7 @@ class BeamSearchRunner:
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
             )
-        shard = getattr(self.workspace.execution_owner, "shard", None)
+        shard = getattr(self.workspace.execution_owner, "selection_group", None)
         if shard is not None:
             shard.synchronize(
                 self._selected_tokens,

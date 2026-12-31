@@ -5,6 +5,7 @@
 from functools import partialmethod
 
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
@@ -27,7 +28,29 @@ from vllm_gr.v1.worker.model_runner_patch import (
 from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 
+class _BeamPCPManager(PCPManager):
+    """Use V2's balanced query segments and global slots with paged Beam GQA."""
+
+    @staticmethod
+    def validate_config(vllm_config, supports_mm_inputs):
+        from vllm_gr.config import GRAttentionBackend, GRConfig
+        from vllm_gr.config.execution import validate_gr_execution_config
+
+        validate_gr_execution_config(vllm_config)
+        config = GRConfig.from_vllm_config(vllm_config)
+        if (
+            supports_mm_inputs
+            or config.attention_backend is not GRAttentionBackend.CUSTOM
+            or not vllm_config.model_config.enforce_eager
+        ):
+            raise ValueError("CUDA Beam PCP requires eager CUSTOM attention and a text decoder")
+
+
 class CudaGRModelRunnerV2(GPUModelRunner):
+    @property
+    def pcp_manager_cls(self):
+        return _BeamPCPManager
+
     execute_model = gr.make_patched_execute_model_v2(GPUModelRunner.execute_model)
     sample_tokens = sample_gr_tokens(gr.make_patched_sample_tokens_v2(GPUModelRunner.sample_tokens))
     capture_model = gr.make_patched_capture_model_v2(GPUModelRunner.capture_model)

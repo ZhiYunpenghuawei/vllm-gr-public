@@ -77,8 +77,10 @@ class AscendWorker(WorkerBase):
     def init_device(self) -> None:
         validate_parallel_config(self.parallel_config)
         tp = self.parallel_config.tensor_parallel_size
-        if not 0 <= self.rank < tp or not 0 <= self.local_rank < tp:
-            raise ValueError(f"Ascend rank and local rank must be in [0, {tp})")
+        pcp = self.parallel_config.prefill_context_parallel_size
+        size = tp * pcp
+        if not 0 <= self.rank < size or not 0 <= self.local_rank < size:
+            raise ValueError(f"Ascend rank and local rank must be in [0, {size})")
         if self.device is not None:
             raise RuntimeError("The Ascend Worker is already initialized")
         if torch.distributed.is_initialized() or is_workspace_manager_initialized():
@@ -110,7 +112,7 @@ class AscendWorker(WorkerBase):
             self._resources.callback(destroy_model_parallel)
             with set_current_vllm_config(self.vllm_config):
                 init_distributed_environment(
-                    world_size=tp,
+                    world_size=size,
                     rank=self.rank,
                     distributed_init_method=self.distributed_init_method,
                     local_rank=self.local_rank,
@@ -118,7 +120,7 @@ class AscendWorker(WorkerBase):
                 )
                 if torch.distributed.get_backend() != "hccl":
                     raise RuntimeError("Ascend distributed initialization did not select HCCL")
-                ensure_model_parallel_initialized(tp, 1, 1, 1, backend="hccl")
+                ensure_model_parallel_initialized(tp, 1, pcp, 1, backend="hccl")
                 set_random_seed(self.model_config.seed)
 
                 # Account for communication allocations before budgeting KV

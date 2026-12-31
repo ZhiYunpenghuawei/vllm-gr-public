@@ -732,6 +732,33 @@ def test_failed_first_stage_retires_held_constraint_version(
         wrapper.close()
 
 
+@pytest.mark.parametrize("pcp_peer", [False, True])  # type: ignore[misc]
+def test_terminal_peer_finishes_collectives_before_release(
+    native: SimpleNamespace, pcp_peer: bool
+) -> None:
+    runner = SimpleNamespace(requests={"req": object()}, synchronize=Mock())
+    execution = native.AscendBeamExecution(runner, SimpleNamespace(beam_sid_stage_vocab=False), {})
+    execution._output_rank = False
+    execution.pcp_group = SimpleNamespace(primary=False) if pcp_peer else None
+    execution.shard = object()
+    execution.session = object()
+    execution.request_ids = ("req",)
+    execution._temperatures = torch.ones(1)
+    execution.select_shard = Mock()
+    metadata = SimpleNamespace(is_last_stage=True, stage_index=2)
+    view = SimpleNamespace(candidate_top_k=2)
+    execution.pending = (metadata, view, torch.empty(1, 2), False)
+    # An unsuccessful fence must preserve ownership for retirement.
+    runner.synchronize.side_effect = RuntimeError("fence failed")
+    with pytest.raises(RuntimeError, match="fence failed"):
+        execution.sample()
+    assert execution._failed and "req" in runner.requests
+    assert execution.select_shard.call_count == int(not pcp_peer)
+    runner.synchronize.side_effect = None
+    execution._release()
+    assert not runner.requests and execution.session is None
+
+
 @pytest.mark.parametrize("include_scores", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("include_parents", [False, True])  # type: ignore[misc]
 def test_terminal_packed_payload_keeps_exact_optional_fields(

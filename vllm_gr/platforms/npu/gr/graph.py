@@ -21,6 +21,7 @@ from .runtime import use_offline_beam_kernels
 def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
     deployment = gr.deployment
+    pcp = getattr(getattr(config, "parallel_config", None), "prefill_context_parallel_size", 1)
     table = runtime_constraint_table(gr)
     settings = GraphSettings(
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
@@ -34,10 +35,12 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         prefill_buckets=tuple(get_default_buckets(config))
         if deployment.prefill_graph_enabled
         else (),
-        bsnd_specs=deployment.npu_bsnd_capture_specs,
+        bsnd_specs=deployment.npu_bsnd_capture_specs if pcp == 1 else "",
         cached_specs=tuple(
             map(parse_cached_prefill_spec, deployment.npu_cached_prefill_specs or ())
-        ),
+        )
+        if pcp == 1
+        else (),
         generation=CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1,
         offline=building_offline_llm(),
         offline_beam=use_offline_beam_kernels(config),

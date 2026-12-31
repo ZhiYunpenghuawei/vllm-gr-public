@@ -63,10 +63,37 @@ class BeamVocabShard:
 
     def synchronize(self, *tensors: torch.Tensor | None) -> None:
         """Make rank zero's decision authoritative before any local KV gather."""
-        for tensor in tensors:
-            if tensor is None or not tensor.numel():
-                continue
-            buffer = tensor.contiguous()
-            self.group.broadcast(buffer, src=0)
-            if buffer is not tensor:
-                tensor.copy_(buffer)
+        broadcast_rows(self.group, *tensors)
+
+
+class BeamContextGroup:
+    """Keep one authoritative TP group for candidates and parent history."""
+
+    @classmethod
+    def for_runner(cls, runner: Any, shard: BeamVocabShard | None) -> BeamContextGroup | None:
+        parallel = getattr(getattr(runner, "vllm_config", None), "parallel_config", None)
+        if getattr(parallel, "prefill_context_parallel_size", 1) == 1:
+            return None
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        return cls(get_pcp_group(), shard)
+
+    def __init__(self, group: Any, shard: BeamVocabShard | None):
+        self.group = group
+        self.shard = shard
+        self.primary = group.rank_in_group == 0
+
+    def synchronize(self, *tensors: torch.Tensor | None) -> None:
+        if self.primary and self.shard is not None:
+            self.shard.synchronize(*tensors)
+        broadcast_rows(self.group, *tensors)
+
+
+def broadcast_rows(group: Any, *tensors: torch.Tensor | None) -> None:
+    for tensor in tensors:
+        if tensor is None or not tensor.numel():
+            continue
+        buffer = tensor.contiguous()
+        group.broadcast(buffer, src=0)
+        if buffer is not tensor:
+            tensor.copy_(buffer)
